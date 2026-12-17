@@ -39,6 +39,10 @@ type Description struct {
 		Owner     bool     `json:"owner"`
 		SiteID    string   `json:"site_id,omitempty"`
 		Scopes    []string `json:"scopes"`
+		// KeyNamespace is the namespace the key was made in, when this call works in another one.
+		KeyNamespace string `json:"key_namespace,omitempty"`
+		// AllNamespaces says the key works in every namespace of its person (list_namespaces, the namespace argument).
+		AllNamespaces bool `json:"all_namespaces,omitempty"`
 	} `json:"access"`
 	Classes map[string]string `json:"classes"`
 	// Counts is the number of tools per class.
@@ -89,6 +93,13 @@ func (c *Config) Describe(ctx context.Context, p *Principal, only string, schema
 	d := &Description{Server: c.Name, Version: c.Version, Instructions: c.Instructions, Guide: c.Guide, Classes: classes,
 		Counts: map[string]int{}, Tools: []DescribedTool{}}
 	d.Access.Namespace, d.Access.Role, d.Access.Owner, d.Access.SiteID = p.Namespace, p.Role, p.Owner, p.SiteID
+	d.Access.AllNamespaces = c.multi(p)
+	if p.homeOf() != p.Namespace {
+		d.Access.KeyNamespace = p.homeOf()
+	}
+	if d.Access.AllNamespaces {
+		d.Instructions += workspacesNote
+	}
 	d.Access.Scopes = []string{}
 	for s, ok := range p.Scopes {
 		if ok {

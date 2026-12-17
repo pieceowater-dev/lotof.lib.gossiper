@@ -26,6 +26,15 @@ type Principal struct {
 	SiteID    string // "" = any site (resource) of the namespace; otherwise the key is confined to this one
 	Owner     bool   // the key was issued by the namespace owner
 	Role      string // optional: the creator's role in the product (e.g. a staff role), set by the gateway that resolves the key
+
+	// Home is the namespace the key was made in when this principal works in another one of its person's namespaces
+	// (see Config.Workspaces); "" means Namespace is the key's own.
+	Home string
+	// Chosen is the namespace the call asked for (its namespace argument or Config.Infer), "" when none.
+	Chosen string
+
+	cfg     *Config // the endpoint, for Workspaces and In
+	refused error   // the request asked for a namespace it cannot work in
 }
 
 // Need returns an error unless the key carries the scope.

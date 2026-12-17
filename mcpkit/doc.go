@@ -10,6 +10,9 @@
 //   - AddTool: registers a typed tool behind a permission class (Read, Write, Act), so a tool cannot forget its check.
 //   - describe_server: a read tool every server gets, telling an AI what the server is for (Instructions, the optional
 //     longer Guide), what its key may do and every tool with its class and, on request, its schema.
+//   - Workspaces (Config.Workspaces, Enter, Infer): one key works in every namespace of the person behind it, with
+//     their own role in each; every tool takes an optional "namespace" argument and the server gets list_namespaces.
+//     A key bound to one site stays in its namespace. See workspaces.go.
 //   - GRPCError: turns a gRPC status into the plain message a model can act on.
 //   - package mcpkit/oauth: the optional sign-in server for AI clients (client registration, authorize -> consent page,
 //     token with PKCE, sealed one-time codes) that hands out ordinary access keys through a KeyIssuer.

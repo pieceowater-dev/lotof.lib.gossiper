@@ -52,6 +52,20 @@ type Config struct {
 	MaxBody int64
 	// Logger receives one line per tool call, default slog.Default().
 	Logger *slog.Logger
+
+	// Workspaces, when set, lets one key work in every namespace of the person behind it (see workspaces.go): it
+	// lists those namespaces (mcpkit reuses the answer for a few seconds). Every tool then takes an optional
+	// "namespace" argument and the server gets list_namespaces. No tool may take an argument of that name itself.
+	Workspaces func(ctx context.Context, p *Principal) ([]Workspace, error)
+	// Enter, optional, completes the principal of another namespace the person belongs to, typically their product
+	// role there. mcpkit has set Namespace, Owner (and Role "OWNER" for an owner) and keeps the key's id, user and
+	// scopes whatever Enter returns. An error or nil refuses the namespace.
+	Enter func(ctx context.Context, p *Principal, w Workspace) (*Principal, error)
+	// Infer, optional, names the namespace a tool call is meant for when it gave none (Pages: the namespace of the
+	// site_id); "" keeps the key's own namespace.
+	Infer func(ctx context.Context, p *Principal, tool string, args map[string]any) string
+
+	wsCache workspaceCache
 }
 
 func (c *Config) defaults() {
@@ -76,7 +90,14 @@ func (c *Config) defaults() {
 // principal gets a server without tools. The handler uses it for every request; tests may call it directly.
 func (c *Config) NewServer(p *Principal) *sdk.Server {
 	c.defaults()
-	srv := sdk.NewServer(&sdk.Implementation{Name: c.Name, Version: c.Version}, &sdk.ServerOptions{Instructions: c.Instructions, SchemaCache: schemas})
+	instructions := c.Instructions
+	if p != nil {
+		p.cfg = c
+		if c.multi(p) {
+			instructions += workspacesNote
+		}
+	}
+	srv := sdk.NewServer(&sdk.Implementation{Name: c.Name, Version: c.Version}, &sdk.ServerOptions{Instructions: instructions, SchemaCache: schemas})
 	if p == nil {
 		return srv
 	}
@@ -84,6 +105,7 @@ func (c *Config) NewServer(p *Principal) *sdk.Server {
 	if c.Register != nil {
 		c.Register(srv, p)
 	}
+	c.addWorkspaces(srv, p)
 	c.addDescribe(srv, p)
 	return srv
 }
@@ -129,6 +151,15 @@ func (c *Config) Handler() http.Handler {
 		if p.Scopes == nil {
 			p.Scopes = map[string]bool{}
 		}
+		p.cfg = c
+		if c.multi(p) {
+			body, err := readBody(r)
+			if err != nil {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			p = c.forRequest(r.Context(), p, body)
+		}
 		inner.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
 	})
 }
@@ -160,8 +191,8 @@ func logCalls(srv *sdk.Server, log *slog.Logger, p *Principal) {
 			if cr, ok := res.(*sdk.CallToolResult); ok && cr != nil && cr.IsError {
 				failed = true
 			}
-			log.Info("mcp tool", slog.String("token", p.TokenID), slog.String("namespace", p.Namespace), slog.String("user", p.UserID),
-				slog.String("tool", name), slog.Bool("failed", failed), slog.Int64("ms", time.Since(start).Milliseconds()))
+			log.Info("mcp tool", slog.String("token", p.TokenID), slog.String("namespace", p.Namespace), slog.String("key_namespace", p.homeOf()),
+				slog.String("user", p.UserID), slog.String("tool", name), slog.Bool("failed", failed), slog.Int64("ms", time.Since(start).Milliseconds()))
 			return res, err
 		}
 	})
