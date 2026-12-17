@@ -30,6 +30,8 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: '1.27'
+          # the hosted runner's cached 1.27.x can lag a security release (govulncheck then fails on the standard library)
+          check-latest: true
           cache: false
 
       - name: Download dependencies
