@@ -37,7 +37,7 @@ func NewPostgres(dsn string, enableLogs bool, autoMigrateEntities []any) *Postgr
 	}
 
 	// PreferSimpleProtocol disables server-side prepared statement caching.
-	// This connection pool is shared across every tenant, and SwitchSchema
+	// This connection pool is shared across every tenant, and WithSchema
 	// below repoints search_path per request on whatever connection gets
 	// checked out — a cached prepared plan from one tenant's schema is
 	// therefore not safe to reuse against another tenant's identically
@@ -115,39 +115,13 @@ func (p *Postgres) SeedData(data []any) error {
 	return nil
 }
 
-// SwitchSchema points a checked-out connection's search_path at the given
-// tenant schema and immediately releases that connection back to the pool.
-//
-// Deprecated: this is unsafe to use for anything beyond a diagnostic Exec.
-// Postgres's search_path is a per-session (per-connection) setting, while
-// *sql.DB pools many physical connections — the very next call against
-// GetDB() checks out a connection independently and is NOT guaranteed to
-// be the same one this just configured. In practice, under any concurrency
-// (or even a tight sequential loop across many schemas, as tenant
-// migration does), queries silently run against whatever search_path the
-// connection previously had — typically "public" — instead of the
-// intended tenant schema, with no error raised anywhere. Use WithSchema
-// instead, which pins one connection for the whole operation via a
-// transaction. Kept only for source compatibility with existing callers;
-// do not use it in new code.
-func (p *Postgres) SwitchSchema(schema string) *gorm.DB {
-	quoted, err := generic.QuotePGIdentifier(schema)
-	if err != nil {
-		errDB := p.db.Session(&gorm.Session{})
-		errDB.Error = fmt.Errorf("failed to switch schema: %w", err)
-		return errDB
-	}
-	return p.db.Exec(fmt.Sprintf("SET search_path TO %s", quoted))
-}
-
 // WithSchema runs fn against a connection pinned to the given tenant
-// schema's search_path for the lifetime of the call, then releases it —
-// the safe replacement for SwitchSchema()-then-separate-query. A
+// schema's search_path for the lifetime of the call, then releases it. A
 // transaction is the standard Go database/sql idiom for pinning exactly
 // one physical connection across multiple statements (SET search_path,
-// then fn's own queries), which is what closes the race described on
-// SwitchSchema. Postgres DDL is transactional, so this is equally safe to
-// use for AutoMigrate as for ordinary CRUD.
+// then fn's own queries), so no other request can repoint it half-way.
+// Postgres DDL is transactional, so this is equally safe to use for
+// AutoMigrate as for ordinary CRUD.
 func (p *Postgres) WithSchema(ctx context.Context, schema string, fn func(tx *gorm.DB) error) error {
 	quoted, err := generic.QuotePGIdentifier(schema)
 	if err != nil {
@@ -158,15 +132,20 @@ func (p *Postgres) WithSchema(ctx context.Context, schema string, fn func(tx *go
 	// work atomic; opening a second one here would block on the first one's
 	// uncommitted rows. search_path is re-applied because that connection
 	// may have been pinned to a different schema, or to none.
+	//
+	// SET LOCAL, not SET: a plain SET is a session setting and stayed on the
+	// connection after COMMIT, so the next query of any code path that did
+	// not go through WithSchema ran in the previous tenant's schema. SET
+	// LOCAL ends with the transaction.
 	if tx, ok := dbtx.From(ctx); ok {
-		if err := tx.Exec(fmt.Sprintf("SET search_path TO %s", quoted)).Error; err != nil {
+		if err := tx.Exec(fmt.Sprintf("SET LOCAL search_path TO %s", quoted)).Error; err != nil {
 			return fmt.Errorf("failed to set search_path: %w", err)
 		}
 		return fn(tx)
 	}
 
 	return p.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec(fmt.Sprintf("SET search_path TO %s", quoted)).Error; err != nil {
+		if err := tx.Exec(fmt.Sprintf("SET LOCAL search_path TO %s", quoted)).Error; err != nil {
 			return fmt.Errorf("failed to set search_path: %w", err)
 		}
 		return fn(tx)
@@ -185,16 +164,27 @@ func (p *Postgres) WithSchemaReadOnly(ctx context.Context, schema string, fn fun
 	// Reads inside a caller's transaction have to run on that same
 	// connection, or they will not see its uncommitted writes.
 	if tx, ok := dbtx.From(ctx); ok {
-		if err := tx.Exec(fmt.Sprintf("SET search_path TO %s", quoted)).Error; err != nil {
+		if err := tx.Exec(fmt.Sprintf("SET LOCAL search_path TO %s", quoted)).Error; err != nil {
 			return fmt.Errorf("failed to set search_path: %w", err)
 		}
 		return fn(tx)
 	}
 
-	return p.db.WithContext(ctx).Connection(func(tx *gorm.DB) error {
+	return p.db.WithContext(ctx).Connection(func(tx *gorm.DB) (err error) {
+		// No transaction here, so SET LOCAL would do nothing: set it for the
+		// session and put it back before the connection returns to the pool,
+		// or the next borrower runs in this tenant's schema. The reset runs on
+		// its own context: a cancelled request must not skip it.
 		if err := tx.Exec(fmt.Sprintf("SET search_path TO %s", quoted)).Error; err != nil {
 			return fmt.Errorf("failed to set search_path: %w", err)
 		}
+		defer func() {
+			resetCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if rerr := tx.WithContext(resetCtx).Exec("RESET search_path").Error; rerr != nil && err == nil {
+				err = fmt.Errorf("failed to reset search_path: %w", rerr)
+			}
+		}()
 		// Connection hands over a handle whose statement is shared by every chain built on it, so the table and
 		// conditions of one query leaked into the next (a Count on clients followed by a Find on rules ran
 		// SELECT * FROM clients WHERE id = ? AND trigger = ?). A new session gives each chain a fresh statement
