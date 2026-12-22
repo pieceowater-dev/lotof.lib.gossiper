@@ -12,6 +12,14 @@
 // Hashes written before this still verify (IsLegacyHash), so callers can
 // re-hash a secret the first time its owner proves they know it instead of
 // forcing everyone to pick a new one.
+//
+// That MD5 branch is meant to end. Every accepted MD5 hash is counted
+// (LegacyMD5Stats) and logged, so the services can tell when the last of
+// them has been re-hashed, and a cutoff (SECRETS_MD5_CUTOFF, or
+// SetLegacyMD5Cutoff) switches the branch off from a chosen day: after it an
+// MD5 hash never verifies and its owner has to have the secret reset. With
+// no cutoff set the old hashes keep working, so nobody is locked out by a
+// library upgrade alone.
 package secrets
 
 import (
@@ -20,8 +28,13 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"math/big"
+	"os"
 	"regexp"
+	"strings"
+	"sync/atomic"
+	"time"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -51,8 +64,8 @@ func HashPIN(pin string) (string, error) {
 	return Hash(pin)
 }
 
-// VerifyPIN reports whether pin matches hash, accepting both bcrypt and the
-// legacy MD5 hashes.
+// VerifyPIN reports whether pin matches hash, accepting both bcrypt and,
+// until the cutoff, the legacy MD5 hashes.
 func VerifyPIN(pin string, hash string) bool {
 	if err := ValidatePINFormat(pin); err != nil {
 		return false
@@ -87,19 +100,95 @@ func Hash(secret string) (string, error) {
 	return string(hash), nil
 }
 
-// Verify reports whether secret matches hash, accepting both bcrypt and the
-// legacy MD5 hashes.
+// Verify reports whether secret matches hash, accepting both bcrypt and,
+// until the cutoff (see LegacyMD5Cutoff), the legacy MD5 hashes.
 func Verify(secret string, hash string) bool {
 	if secret == "" || hash == "" {
 		return false
 	}
 	if IsLegacyHash(hash) {
-		// #nosec G401 -- verifying a hash written before bcrypt; a
-		// successful verification lets the caller re-hash it.
-		sum := md5.Sum([]byte(secret))
-		return subtle.ConstantTimeCompare([]byte(hex.EncodeToString(sum[:])), []byte(hash)) == 1
+		return verifyLegacy(secret, hash)
 	}
 	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(secret)) == nil
+}
+
+// LegacyMD5CutoffEnv names the environment variable holding the cutoff: a day
+// ("2027-03-01", midnight UTC) or an RFC 3339 time. From that moment an MD5
+// hash no longer verifies. Empty means no cutoff.
+const LegacyMD5CutoffEnv = "SECRETS_MD5_CUTOFF"
+
+var (
+	legacyAccepted atomic.Uint64
+	legacyRefused  atomic.Uint64
+	cutoffOverride atomic.Pointer[time.Time]
+	now            = time.Now
+)
+
+// LegacyStats counts MD5 hashes met by Verify since the process started.
+type LegacyStats struct {
+	// Accepted is how many matched (each one should have been re-hashed by
+	// the caller right after).
+	Accepted uint64
+	// Refused is how many were refused because the cutoff had passed,
+	// whether or not the secret was right.
+	Refused uint64
+}
+
+// LegacyMD5Stats returns the counters behind the MD5 branch, for a service's
+// metrics or a periodic log line.
+func LegacyMD5Stats() LegacyStats {
+	return LegacyStats{Accepted: legacyAccepted.Load(), Refused: legacyRefused.Load()}
+}
+
+// SetLegacyMD5Cutoff sets the cutoff in code, taking precedence over
+// SECRETS_MD5_CUTOFF. The zero time clears it (the variable applies again).
+func SetLegacyMD5Cutoff(t time.Time) {
+	if t.IsZero() {
+		cutoffOverride.Store(nil)
+		return
+	}
+	cutoffOverride.Store(&t)
+}
+
+// LegacyMD5Cutoff is the moment MD5 hashes stop verifying, and whether one is
+// set. An unreadable SECRETS_MD5_CUTOFF is logged and treated as unset: a
+// typo must not lock everybody with an old PIN out at once.
+func LegacyMD5Cutoff() (time.Time, bool) {
+	if t := cutoffOverride.Load(); t != nil {
+		return *t, true
+	}
+	raw := strings.TrimSpace(os.Getenv(LegacyMD5CutoffEnv))
+	if raw == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.DateOnly, raw); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t, true
+	}
+	slog.Error("secrets: "+LegacyMD5CutoffEnv+" is not a date (2027-03-01) or an RFC 3339 time; MD5 hashes are still accepted",
+		slog.String("value", raw))
+	return time.Time{}, false
+}
+
+func verifyLegacy(secret, hash string) bool {
+	if cutoff, ok := LegacyMD5Cutoff(); ok && !now().Before(cutoff) {
+		refused := legacyRefused.Add(1)
+		slog.Warn("secrets: an MD5 hash was refused, the cutoff has passed; the secret has to be reset",
+			slog.Time("cutoff", cutoff), slog.Uint64("refused_total", refused))
+		return false
+	}
+	// #nosec G401 -- verifying a hash written before bcrypt; a
+	// successful verification lets the caller re-hash it.
+	sum := md5.Sum([]byte(secret))
+	if subtle.ConstantTimeCompare([]byte(hex.EncodeToString(sum[:])), []byte(hash)) != 1 {
+		return false
+	}
+	accepted := legacyAccepted.Add(1)
+	slog.Warn("secrets: a secret still stored as unsalted MD5 was accepted; the caller should re-hash it now",
+		slog.Uint64("accepted_total", accepted))
+	return true
 }
 
 // IsLegacyHash reports whether this hash still uses the old MD5 scheme, so
