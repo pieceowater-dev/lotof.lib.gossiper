@@ -3,6 +3,7 @@ package gossiper
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"strings"
@@ -30,6 +31,7 @@ func srvIntercept(t *testing.T, secret, sent, method string, exempt ...string) e
 }
 
 func TestServiceAuthServer_NoSecret_AllowsAll(t *testing.T) {
+	t.Setenv("ENVIRONMENT", "development")
 	if err := srvIntercept(t, "", "", "/x.Y/Z"); err != nil {
 		t.Fatalf("no-secret must be a no-op, got %v", err)
 	}
@@ -151,10 +153,51 @@ func TestWithClientInterceptors_AppliesRegisteredOnes(t *testing.T) {
 }
 
 func TestServiceAuthSecretRequired(t *testing.T) {
-	for env, want := range map[string]bool{"": false, "development": false, "Dev": false, "local": false, "test": false, "production": true, "prod": true, "staging": true} {
-		if got := ServiceAuthSecretRequired(env); got != want {
-			t.Errorf("%q: got %v, want %v", env, got, want)
+	for env, want := range map[string]bool{"development": false, "Dev": false, "local": false, "test": false, "production": true, "prod": true, "staging": true} {
+		for _, inCluster := range []bool{false, true} {
+			if got := secretsRequired(env, inCluster); got != want {
+				t.Errorf("%q (in cluster %v): got %v, want %v", env, inCluster, got, want)
+			}
 		}
+	}
+	// An empty ENVIRONMENT is production inside Kubernetes (a ConfigMap that lost the line must not switch the checks
+	// off) and development on a laptop, where the services' .env files mostly do not set it.
+	if !secretsRequired("", true) {
+		t.Error("an empty ENVIRONMENT inside Kubernetes must require secrets")
+	}
+	if secretsRequired("  ", false) {
+		t.Error("an empty ENVIRONMENT outside Kubernetes must stay development")
+	}
+
+	t.Setenv("KUBERNETES_SERVICE_HOST", "10.100.0.1")
+	if !ServiceAuthSecretRequired("") {
+		t.Error("ServiceAuthSecretRequired must read KUBERNETES_SERVICE_HOST")
+	}
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	if ServiceAuthSecretRequired("") {
+		t.Error("without KUBERNETES_SERVICE_HOST an empty ENVIRONMENT is development")
+	}
+}
+
+func TestNewServiceAuthServerInterceptor_ReturnsErrorInsteadOfExiting(t *testing.T) {
+	t.Setenv("ENVIRONMENT", "production")
+	i, err := NewServiceAuthServerInterceptor("", ServiceAuthEnforce)
+	var missing *MissingSecretError
+	if i != nil || !errors.As(err, &missing) || missing.Variable != "SERVICE_AUTH_SECRET" {
+		t.Fatalf("an empty secret in production must be an error naming the variable, got %v, %v", i, err)
+	}
+	if i, err := NewServiceAuthServerInterceptor("topsecret", ServiceAuthEnforce); err != nil || i == nil {
+		t.Fatalf("a set secret must build the interceptor, got %v", err)
+	}
+
+	t.Setenv("ENVIRONMENT", "")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "10.100.0.1")
+	if _, err := NewServiceAuthServerInterceptor("", ServiceAuthEnforce); err == nil {
+		t.Fatal("an empty ENVIRONMENT inside Kubernetes must not switch service auth off")
+	}
+	t.Setenv("ENVIRONMENT", "development")
+	if i, err := NewServiceAuthServerInterceptor("", ServiceAuthEnforce); err != nil || i == nil {
+		t.Fatalf("development may run without a secret, got %v", err)
 	}
 }
 
@@ -178,6 +221,31 @@ func TestSecretEnv(t *testing.T) {
 	delete(env, "ENVIRONMENT")
 	secretEnv("MISSING", get, exit)
 	if exited != 1 {
-		t.Fatal("an empty secret in development (or with no ENVIRONMENT) must be allowed")
+		t.Fatal("an empty secret in development (or with no ENVIRONMENT outside Kubernetes) must be allowed")
+	}
+	env["KUBERNETES_SERVICE_HOST"] = "10.100.0.1"
+	secretEnv("MISSING", get, exit)
+	if exited != 2 {
+		t.Fatal("an empty secret with no ENVIRONMENT inside Kubernetes must stop the service")
+	}
+}
+
+func TestRequireSecretEnv(t *testing.T) {
+	env := map[string]string{"ENVIRONMENT": "production", "X_SECRET": "s3cr3t-x"}
+	get := func(k string) string { return env[k] }
+	if v, err := requireSecretEnv("X_SECRET", get); v != "s3cr3t-x" || err != nil {
+		t.Fatalf("a set secret must be returned, got %q, %v", v, err)
+	}
+	_, err := requireSecretEnv("MISSING", get)
+	var missing *MissingSecretError
+	if !errors.As(err, &missing) || missing.Variable != "MISSING" {
+		t.Fatalf("an empty secret in production must be a MissingSecretError naming it, got %v", err)
+	}
+	if strings.Contains(err.Error(), "s3cr3t") {
+		t.Fatal("the error must not carry any secret value")
+	}
+	env["ENVIRONMENT"] = "local"
+	if v, err := requireSecretEnv("MISSING", get); v != "" || err != nil {
+		t.Fatalf("local may run without the secret, got %q, %v", v, err)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHashPIN_IsSaltedAndVerifies(t *testing.T) {
@@ -138,5 +139,97 @@ func TestHashAndVerifyPhrase(t *testing.T) {
 	legacy := hex.EncodeToString(sum[:])
 	if !IsLegacyHash(legacy) || !Verify("сегодня понедельник", legacy) {
 		t.Fatal("a legacy phrase hash must still verify")
+	}
+}
+
+func legacyOf(secret string) string {
+	sum := md5.Sum([]byte(secret))
+	return hex.EncodeToString(sum[:])
+}
+
+func resetCutoff(t *testing.T) {
+	t.Helper()
+	t.Setenv(LegacyMD5CutoffEnv, "")
+	SetLegacyMD5Cutoff(time.Time{})
+	t.Cleanup(func() { SetLegacyMD5Cutoff(time.Time{}) })
+}
+
+// Without a cutoff an MD5 hash keeps verifying (nobody is locked out by an upgrade) and every match is counted, so a
+// service can see when the last one has been re-hashed.
+func TestLegacyMD5_CountedUntilCutoff(t *testing.T) {
+	resetCutoff(t)
+	before := LegacyMD5Stats()
+	if !VerifyPIN("4321", legacyOf("4321")) {
+		t.Fatal("without a cutoff a legacy PIN must verify")
+	}
+	if VerifyPIN("1234", legacyOf("4321")) {
+		t.Fatal("a wrong PIN must not verify")
+	}
+	after := LegacyMD5Stats()
+	if after.Accepted != before.Accepted+1 || after.Refused != before.Refused {
+		t.Fatalf("one accepted legacy hash expected, got %+v -> %+v", before, after)
+	}
+}
+
+func TestLegacyMD5_CutoffRefuses(t *testing.T) {
+	resetCutoff(t)
+	SetLegacyMD5Cutoff(time.Now().Add(time.Hour))
+	if !Verify("phrase", legacyOf("phrase")) {
+		t.Fatal("before the cutoff a legacy hash must still verify")
+	}
+
+	SetLegacyMD5Cutoff(time.Now().Add(-time.Minute))
+	before := LegacyMD5Stats()
+	if Verify("phrase", legacyOf("phrase")) {
+		t.Fatal("after the cutoff a legacy hash must never verify, even with the right secret")
+	}
+	if got := LegacyMD5Stats(); got.Refused != before.Refused+1 || got.Accepted != before.Accepted {
+		t.Fatalf("one refused legacy hash expected, got %+v -> %+v", before, got)
+	}
+
+	// bcrypt hashes are not affected by the cutoff
+	fresh, err := Hash("phrase")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !Verify("phrase", fresh) {
+		t.Fatal("the cutoff must not touch bcrypt hashes")
+	}
+
+	SetLegacyMD5Cutoff(time.Time{})
+	if !Verify("phrase", legacyOf("phrase")) {
+		t.Fatal("clearing the cutoff must accept legacy hashes again")
+	}
+}
+
+func TestLegacyMD5_CutoffFromEnvironment(t *testing.T) {
+	resetCutoff(t)
+	t.Setenv(LegacyMD5CutoffEnv, "2020-01-01")
+	if c, ok := LegacyMD5Cutoff(); !ok || !c.Equal(time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("a day must be read as midnight UTC, got %v %v", c, ok)
+	}
+	if VerifyPIN("4321", legacyOf("4321")) {
+		t.Fatal("a past cutoff from the environment must refuse legacy hashes")
+	}
+
+	t.Setenv(LegacyMD5CutoffEnv, "2999-01-01T00:00:00Z")
+	if !VerifyPIN("4321", legacyOf("4321")) {
+		t.Fatal("a future cutoff must still accept legacy hashes")
+	}
+
+	// a typo must not lock everybody out
+	t.Setenv(LegacyMD5CutoffEnv, "01.03.2027")
+	if _, ok := LegacyMD5Cutoff(); ok {
+		t.Fatal("an unreadable cutoff must count as unset")
+	}
+	if !VerifyPIN("4321", legacyOf("4321")) {
+		t.Fatal("an unreadable cutoff must keep accepting legacy hashes")
+	}
+
+	// the code setting wins over the environment
+	SetLegacyMD5Cutoff(time.Now().Add(-time.Hour))
+	t.Setenv(LegacyMD5CutoffEnv, "2999-01-01")
+	if VerifyPIN("4321", legacyOf("4321")) {
+		t.Fatal("SetLegacyMD5Cutoff must take precedence over the environment")
 	}
 }

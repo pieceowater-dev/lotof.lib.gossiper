@@ -23,7 +23,7 @@ Consequences: a bad commit on `main` that passes the checks is tagged and cannot
 |---|---|
 | `gossiper.go` | Public facade: `NewServerManager`, `NewGRPCServ`, `NewRESTServ`, `NewDB`, `NewTransportFactory`, filter/sort/pagination helpers, `NewTenantManager`, AES-256 helpers, observability wrappers |
 | `grpcserver.go` | `NewGRPCServer(interceptors...)`: baseline inbound gRPC server (see below) |
-| `grpcauth.go` | Service-to-service auth: `ServiceAuthClientInterceptor`, `ServiceAuthServerInterceptor[WithMode]` (header `x-service-auth`, modes `enforce` and `report`) |
+| `grpcauth.go` | Service-to-service auth: `ServiceAuthClientInterceptor`, `NewServiceAuthServerInterceptor` (returns an error) and `ServiceAuthServerInterceptor[WithMode]` (stops the process instead), header `x-service-auth`, modes `enforce` and `report`; `RequireSecretEnv` / `SecretEnv` for secret variables |
 | `grpcerror.go` | `InternalError`: logs the real error, returns a generic `Internal` status |
 | `readiness.go` | `WatchReadiness`, `PingDatabase`: separate `readiness` health service so a database outage removes pods from rotation without restarting them |
 | `tx.go` | `InTx`, `InTxSchema`, `ContextWithTx`, `DBFromContext`: transactions carried in the context, per-tenant schema variant |
@@ -103,6 +103,12 @@ For OAuth: `oa := oauth.New(secret, publicURL, consentPageURL)`, mount `oa.Handl
 ## Secrets
 
 `secrets` hashes PINs and short secrets with bcrypt (per-secret salt, tunable cost). Hashes from the old unsalted-MD5 scheme still verify (`IsLegacyHash`), so callers can re-hash on the first successful use. `GeneratePIN`, `ValidatePINFormat`, `Hash`, `Verify` are the entry points.
+
+The MD5 branch has an end: every accepted MD5 hash is logged and counted (`LegacyMD5Stats`), and `SECRETS_MD5_CUTOFF` (a day such as `2027-03-01`, or an RFC 3339 time; `SetLegacyMD5Cutoff` in code) switches it off from that moment. After the cutoff an MD5 hash never verifies and its owner needs a reset, so set it only once the services report no MD5 hashes left. With no cutoff nothing changes.
+
+## Environment
+
+Secrets read through `RequireSecretEnv`/`SecretEnv` and the service-auth secret may be empty only when `ENVIRONMENT` is `development`, `dev`, `local` or `test`. An empty `ENVIRONMENT` counts as production inside Kubernetes (`KUBERNETES_SERVICE_HOST` is set) and as development elsewhere, with a warning; set it explicitly in both places.
 
 ## Development
 
