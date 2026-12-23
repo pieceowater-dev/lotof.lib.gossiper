@@ -300,11 +300,10 @@ func hasCredentials(c *fiber.Ctx, extra []string) bool {
 		}
 	}
 	// A browser sends its token only as an HttpOnly cookie.
-	found := false
-	c.Request().Header.VisitAllCookie(func(key, value []byte) {
-		if !found && len(value) > 0 && IsAuthCookieName(string(key)) {
-			found = true
+	for key, value := range c.Request().Header.Cookies() {
+		if len(value) > 0 && IsAuthCookieName(string(key)) {
+			return true
 		}
-	})
-	return found
+	}
+	return false
 }

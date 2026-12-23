@@ -35,7 +35,10 @@ func tokenApp(t *testing.T) *fiber.App {
 
 func call(t *testing.T, app *fiber.App, method string, headers map[string]string) (int, string) {
 	t.Helper()
-	req := httptest.NewRequest(method, "http://lota.tools/t", nil)
+	// Origin-form plus a Host header, the way requests reach a gateway;
+	// fasthttp refuses an HTTP/1.1 request without Host since v1.70.
+	req := httptest.NewRequest(method, "/t", nil)
+	req.Host = "lota.tools"
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
@@ -103,7 +106,8 @@ func TestPromoteCookieTokens(t *testing.T) {
 
 func setCookieHeader(t *testing.T, app *fiber.App, host string) string {
 	t.Helper()
-	req := httptest.NewRequest("GET", "http://"+host+"/c", nil)
+	req := httptest.NewRequest("GET", "/c", nil)
+	req.Host = host
 	resp, err := app.Test(req)
 	if err != nil {
 		t.Fatal(err)
@@ -139,7 +143,9 @@ func TestClearAuthCookie(t *testing.T) {
 		return nil
 	})
 	sc := strings.ToLower(setCookieHeader(t, app, "lota.tools"))
-	if !strings.Contains(sc, "atrace-token=;") || !strings.Contains(sc, "expires=") {
+	// Current fasthttp (the services already run v1.69) writes a negative
+	// MaxAge as "max-age=0" without Expires; browsers drop the cookie at once.
+	if !strings.Contains(sc, "atrace-token=;") || !strings.Contains(sc, "max-age=0") {
 		t.Fatalf("clear: %q", sc)
 	}
 }

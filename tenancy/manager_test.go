@@ -96,6 +96,7 @@ func TestManager_SyncTenantNeedsNoSecret(t *testing.T) {
 	// AppBundleSecret is deprecated and unused: a wrong one does not matter,
 	// and the sync reaches the database (here: refuses the nil handle).
 	m := NewManager(ManagerConfig{AppBundleSecret: "short"})
+	//lint:ignore SA1019 the test proves a stale value is ignored
 	if m.SyncTenant(nilDB{}, &EncryptedTenant{Namespace: "ns", Credentials: "garbage"}) {
 		t.Fatal("a nil database handle must fail the sync")
 	}

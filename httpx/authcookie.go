@@ -56,6 +56,7 @@ func ClearAuthCookie(c *fiber.Ctx, name string) {
 }
 
 func newAuthHTTPCookie(hostname, name, value string, maxAge int) *http.Cookie {
+	// #nosec G124 -- Secure is left off only on localhost (plain-http development); HttpOnly and SameSite are fixed.
 	cookie := &http.Cookie{
 		Name:     name,
 		Value:    value,

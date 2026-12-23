@@ -118,11 +118,6 @@ func readNamed(name string) bool {
 	return false
 }
 
-// isRetryableMethod is DefaultRetryPolicy's answer for fullMethod.
-func isRetryableMethod(fullMethod string) bool {
-	return DefaultRetryPolicy().Retryable(fullMethod)
-}
-
 // idempotencyMarks caches markedIdempotent per full method name. Generated
 // code registers its descriptors at init, so the answer does not change.
 var idempotencyMarks sync.Map
