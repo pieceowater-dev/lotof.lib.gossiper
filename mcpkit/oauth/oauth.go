@@ -7,7 +7,8 @@
 //
 // Nothing is stored here. A client id is a signed description of the client, an authorization code is the key
 // sealed with AES-GCM together with what the token request must prove (client, redirect address, PKCE challenge,
-// expiry). Codes are single use: spent ones are remembered until they expire.
+// expiry). Codes are single use: spent ones are remembered until they expire, in the memory of the pod by default
+// and across replicas when Server.UsedCodes is set (see CodeStore).
 package oauth
 
 import (
@@ -48,11 +49,37 @@ type Server struct {
 	Scopes []string
 	// MCPPath is the MCP endpoint relative to base (default "/mcp").
 	MCPPath string
-	sigKey  []byte
-	codeKey [32]byte
+	// UsedCodes, when set, remembers spent codes for every replica (see CodeStore). Without it they are
+	// remembered in this process only.
+	UsedCodes CodeStore
+	sigKey    []byte
+	codeKey   [32]byte
 
 	mu   sync.Mutex
 	used map[string]time.Time
+}
+
+// CodeStore remembers spent authorization codes across the replicas of a gateway, so a code exchanged on one pod
+// is refused on another one too.
+//
+// Without a store each pod remembers the codes it saw, and with several replicas a code could be exchanged once
+// per replica within its two minutes. That replay needs both the code and the PKCE verifier (the verifier never
+// leaves the client that started the flow), and it hands out the very key the real client receives, not a new
+// one. So the default is safe enough for one replica and a small risk with several; set a store when the
+// gateway serving the flow runs more than one replica.
+type CodeStore interface {
+	// Spend records the code nonce as spent until expires and reports whether this was its first use. A
+	// non-nil error means the answer is unknown: the exchange is refused as temporarily unavailable, never let
+	// through.
+	Spend(ctx context.Context, nonce string, expires time.Time) (first bool, err error)
+}
+
+// CodeStoreFunc adapts a function to CodeStore.
+type CodeStoreFunc func(ctx context.Context, nonce string, expires time.Time) (bool, error)
+
+// Spend calls f.
+func (f CodeStoreFunc) Spend(ctx context.Context, nonce string, expires time.Time) (bool, error) {
+	return f(ctx, nonce, expires)
 }
 
 // New returns nil (flow off) without a secret or a public address.
@@ -200,8 +227,17 @@ func (s *Server) Seal(secret, clientID, redirect, challenge, scope string) (stri
 
 var ErrBadGrant = errors.New("invalid_grant")
 
+// ErrCodeStoreUnavailable is returned by ExchangeContext when UsedCodes could not say whether the code was
+// spent. The code is not let through and stays usable for a retry.
+var ErrCodeStoreUnavailable = errors.New("temporarily_unavailable")
+
 // Exchange trades a code and its PKCE verifier for the key. A code works once.
 func (s *Server) Exchange(code, clientID, redirect, verifier string) (secret, scope string, err error) {
+	return s.ExchangeContext(context.Background(), code, clientID, redirect, verifier)
+}
+
+// ExchangeContext is Exchange with a context for UsedCodes.
+func (s *Server) ExchangeContext(ctx context.Context, code, clientID, redirect, verifier string) (secret, scope string, err error) {
 	raw, derr := enc.DecodeString(code)
 	g := s.gcm()
 	if derr != nil || len(raw) < g.NonceSize()+16 || len(code) > 4096 {
@@ -224,10 +260,24 @@ func (s *Server) Exchange(code, clientID, redirect, verifier string) (secret, sc
 		}
 	}
 	_, spent := s.used[p.Nonce]
-	s.used[p.Nonce] = time.Unix(p.Expires, 0).Add(time.Minute)
+	expires := time.Unix(p.Expires, 0).Add(time.Minute)
+	s.used[p.Nonce] = expires
 	s.mu.Unlock()
 	if spent {
 		return "", "", ErrBadGrant
+	}
+	if s.UsedCodes != nil {
+		first, serr := s.UsedCodes.Spend(ctx, p.Nonce, expires)
+		if serr != nil {
+			// Nothing was checked yet, so a retry is not a second guess: forget the local mark.
+			s.mu.Lock()
+			delete(s.used, p.Nonce)
+			s.mu.Unlock()
+			return "", "", ErrCodeStoreUnavailable
+		}
+		if !first {
+			return "", "", ErrBadGrant
+		}
 	}
 	sum := sha256.Sum256([]byte(verifier))
 	if p.ClientID != clientID || p.Redirect != redirect || verifier == "" || len(verifier) < 43 || len(verifier) > 128 ||

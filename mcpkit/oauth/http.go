@@ -2,6 +2,7 @@ package oauth
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -108,7 +109,12 @@ func (s *Server) Handler() http.Handler {
 			oauthErr(w, 400, "unsupported_grant_type", "only authorization_code")
 			return
 		}
-		secret, scope, err := s.Exchange(r.PostForm.Get("code"), r.PostForm.Get("client_id"), r.PostForm.Get("redirect_uri"), r.PostForm.Get("code_verifier"))
+		secret, scope, err := s.ExchangeContext(r.Context(), r.PostForm.Get("code"), r.PostForm.Get("client_id"), r.PostForm.Get("redirect_uri"), r.PostForm.Get("code_verifier"))
+		if errors.Is(err, ErrCodeStoreUnavailable) {
+			w.Header().Set("Retry-After", "5")
+			oauthErr(w, 503, "temporarily_unavailable", "try again in a few seconds")
+			return
+		}
 		if err != nil {
 			oauthErr(w, 400, "invalid_grant", "the code is wrong, expired or already used")
 			return

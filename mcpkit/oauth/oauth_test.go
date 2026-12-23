@@ -179,3 +179,96 @@ func TestConsentURLKeepsTheQueryOfTheConfiguredAddress(t *testing.T) {
 		t.Fatalf("the consent address must keep product and add the request, got %s", got)
 	}
 }
+
+// memoryCodeStore is a shared CodeStore for the tests, as Redis or a table
+// would be across replicas.
+type memoryCodeStore struct {
+	spent map[string]bool
+	err   error
+}
+
+func (m *memoryCodeStore) Spend(_ context.Context, nonce string, _ time.Time) (bool, error) {
+	if m.err != nil {
+		return false, m.err
+	}
+	if m.spent[nonce] {
+		return false, nil
+	}
+	m.spent[nonce] = true
+	return true, nil
+}
+
+func sealTestCode(t *testing.T, s *Server) (code, clientID, redirect string) {
+	t.Helper()
+	redirect = "https://claude.ai/api/mcp/auth_callback"
+	clientID, _, err := s.Register("Claude", []string{redirect})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, err = s.Seal("lpt_secret", clientID, redirect, pkce(verifier), "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return code, clientID, redirect
+}
+
+func TestExchange_SharedStoreStopsReplayOnAnotherReplica(t *testing.T) {
+	podA := New("secret", "https://x.test/api-pages", "https://x.test/consent")
+	podB := New("secret", "https://x.test/api-pages", "https://x.test/consent")
+	code, clientID, redirect := sealTestCode(t, podA)
+
+	// Without a store each pod remembers only its own codes.
+	if _, _, err := podA.Exchange(code, clientID, redirect, verifier); err != nil {
+		t.Fatalf("first exchange: %v", err)
+	}
+	if _, _, err := podA.Exchange(code, clientID, redirect, verifier); !errors.Is(err, ErrBadGrant) {
+		t.Fatalf("the same pod refuses a spent code, got %v", err)
+	}
+	if secret, _, err := podB.Exchange(code, clientID, redirect, verifier); err != nil || secret != "lpt_secret" {
+		t.Fatalf("documented per-pod behavior: another pod does not know the code, got %q %v", secret, err)
+	}
+
+	store := &memoryCodeStore{spent: map[string]bool{}}
+	podC := New("secret", "https://x.test/api-pages", "https://x.test/consent")
+	podD := New("secret", "https://x.test/api-pages", "https://x.test/consent")
+	podC.UsedCodes, podD.UsedCodes = store, store
+	code, clientID, redirect = sealTestCode(t, podC)
+	if _, _, err := podC.Exchange(code, clientID, redirect, verifier); err != nil {
+		t.Fatalf("first exchange with a store: %v", err)
+	}
+	if _, _, err := podD.Exchange(code, clientID, redirect, verifier); !errors.Is(err, ErrBadGrant) {
+		t.Fatalf("with a shared store another pod must refuse the spent code, got %v", err)
+	}
+}
+
+func TestExchange_StoreOutageRefusesButKeepsTheCode(t *testing.T) {
+	store := &memoryCodeStore{spent: map[string]bool{}, err: errors.New("redis down")}
+	s := New("secret", "https://x.test/api-pages", "https://x.test/consent")
+	s.UsedCodes = store
+	code, clientID, redirect := sealTestCode(t, s)
+
+	if _, _, err := s.ExchangeContext(context.Background(), code, clientID, redirect, verifier); !errors.Is(err, ErrCodeStoreUnavailable) {
+		t.Fatalf("an unknown answer must refuse as unavailable, got %v", err)
+	}
+	h := s.Handler()
+	form := url.Values{"grant_type": {"authorization_code"}, "code": {code}, "client_id": {clientID}, "redirect_uri": {redirect}, "code_verifier": {verifier}}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/oauth/token", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "temporarily_unavailable") {
+		t.Fatalf("the token endpoint must answer 503, got %d %s", rec.Code, rec.Body)
+	}
+
+	store.err = nil
+	if secret, _, err := s.Exchange(code, clientID, redirect, verifier); err != nil || secret != "lpt_secret" {
+		t.Fatalf("after the outage the code still works once, got %q %v", secret, err)
+	}
+	if _, _, err := s.Exchange(code, clientID, redirect, verifier); !errors.Is(err, ErrBadGrant) {
+		t.Fatalf("and only once, got %v", err)
+	}
+	s.UsedCodes = CodeStoreFunc(func(context.Context, string, time.Time) (bool, error) { return true, nil })
+	if _, _, err := s.Exchange("garbage", clientID, redirect, verifier); !errors.Is(err, ErrBadGrant) {
+		t.Fatalf("a garbage code never reaches the store, got %v", err)
+	}
+}
