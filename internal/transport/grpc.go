@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"reflect"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
@@ -12,46 +13,79 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-// defaultCallTimeout is applied to Send calls that arrive without a deadline.
-const defaultCallTimeout = 10 * time.Second
+// DefaultCallTimeout is the deadline a call gets when its context has none:
+// on Send, and on connections from the newer client API (ClientInterceptors
+// with a zero timeout). Connections built by CreateClient keep
+// DefaultCallDeadline.
+const DefaultCallTimeout = 10 * time.Second
 
-// sendContextMiddleware is an optional hook called on every outgoing gRPC Send.
-// Register it once at startup via RegisterSendContextMiddleware to inject
-// x-request-id, W3C traceparent, and any other cross-cutting metadata.
-var sendContextMiddleware func(ctx context.Context) context.Context
+// registry holds what services register once at startup. It used to be two
+// bare package variables; the lock makes registering from more than one
+// goroutine safe.
+var registry struct {
+	mu sync.RWMutex
+	// sendContextMiddleware is an optional hook called on every outgoing
+	// gRPC Send, to inject x-request-id, W3C traceparent, and any other
+	// cross-cutting metadata.
+	sendContextMiddleware func(ctx context.Context) context.Context
+	// clientUnaryInterceptors are applied (in order) to every gRPC client
+	// connection built by CreateClient -- unlike sendContextMiddleware they
+	// also cover direct typed-client calls, not just the reflection-based
+	// Send.
+	clientUnaryInterceptors []grpc.UnaryClientInterceptor
+	// dialled is set once a connection took a snapshot of the interceptors:
+	// registering after that does not reach it.
+	dialled bool
+}
 
 // RegisterSendContextMiddleware sets a function that enriches the context before
 // every outgoing gRPC call made by this transport. Calling it again overwrites the
 // previous registration. Safe to call before any transport is created.
 func RegisterSendContextMiddleware(fn func(ctx context.Context) context.Context) {
-	sendContextMiddleware = fn
+	registry.mu.Lock()
+	registry.sendContextMiddleware = fn
+	registry.mu.Unlock()
 }
 
-// clientUnaryInterceptors are applied (in order) to every gRPC client
-// connection built by CreateClient -- unlike sendContextMiddleware they also
-// cover direct typed-client calls, not just the reflection-based Send.
-// Register once at startup via RegisterClientUnaryInterceptor (e.g. to attach
-// a service-to-service auth token to every outgoing call).
-var clientUnaryInterceptors []grpc.UnaryClientInterceptor
+func sendContextMiddleware() func(ctx context.Context) context.Context {
+	registry.mu.RLock()
+	defer registry.mu.RUnlock()
+	return registry.sendContextMiddleware
+}
 
 // RegisterClientUnaryInterceptor appends a client-side unary interceptor that
-// CreateClient will chain onto new connections. Call before creating clients.
+// CreateClient will chain onto new connections. Call before creating clients:
+// connections dialled earlier keep the interceptors they were built with, and
+// a warning says so.
 func RegisterClientUnaryInterceptor(i grpc.UnaryClientInterceptor) {
-	if i != nil {
-		clientUnaryInterceptors = append(clientUnaryInterceptors, i)
+	if i == nil {
+		return
+	}
+	registry.mu.Lock()
+	registry.clientUnaryInterceptors = append(registry.clientUnaryInterceptors, i)
+	late := registry.dialled
+	registry.mu.Unlock()
+	if late {
+		slog.Warn("gRPC client interceptor registered after connections were dialled: those connections do not get it; register at startup, before creating clients")
 	}
 }
 
 // ClientUnaryInterceptors returns a copy of the registered client-side unary
 // interceptors, for connections dialled outside CreateClient.
 func ClientUnaryInterceptors() []grpc.UnaryClientInterceptor {
-	return append([]grpc.UnaryClientInterceptor(nil), clientUnaryInterceptors...)
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	registry.dialled = true
+	return append([]grpc.UnaryClientInterceptor(nil), registry.clientUnaryInterceptors...)
 }
 
 // ResetClientUnaryInterceptorsForTest replaces the registry. Tests only --
 // production code registers once at startup and never resets.
 func ResetClientUnaryInterceptorsForTest(i []grpc.UnaryClientInterceptor) {
-	clientUnaryInterceptors = i
+	registry.mu.Lock()
+	registry.clientUnaryInterceptors = i
+	registry.dialled = false
+	registry.mu.Unlock()
 }
 
 // GRPCTransport handles client-side gRPC transport.
@@ -75,7 +109,7 @@ func (g *GRPCTransport) CreateClient(clientConstructor any) (any, error) {
 	// Registered interceptors first (auth, tracing, ...), then the platform
 	// ones: a default deadline and read-only retries, innermost so every
 	// attempt goes out with the same metadata within the same deadline.
-	chain := append(append([]grpc.UnaryClientInterceptor{}, clientUnaryInterceptors...), PlatformClientInterceptors()...)
+	chain := append(ClientUnaryInterceptors(), PlatformClientInterceptors()...)
 	dialOpts = append(dialOpts, grpc.WithChainUnaryInterceptor(chain...))
 	conn, err := grpc.NewClient(g.address, dialOpts...)
 	if err != nil {
@@ -95,7 +129,11 @@ func (g *GRPCTransport) CreateClient(clientConstructor any) (any, error) {
 }
 
 // Send invokes a gRPC method by name via reflection.
-// If the context has no deadline, a default timeout is applied.
+// If the context has no deadline, DefaultCallTimeout is applied.
+//
+// Deprecated: a misspelled method name fails only at run time. Call the
+// generated typed client directly (gossiper.NewClient gives one with the
+// platform defaults); Send keeps working until the services have moved.
 func (g *GRPCTransport) Send(ctx context.Context, client any, serviceMethod string, request any) (any, error) {
 	clientValue := reflect.ValueOf(client)
 	method := clientValue.MethodByName(serviceMethod)
@@ -103,13 +141,13 @@ func (g *GRPCTransport) Send(ctx context.Context, client any, serviceMethod stri
 		return nil, errors.New("invalid service method: " + serviceMethod)
 	}
 
-	if sendContextMiddleware != nil {
-		ctx = sendContextMiddleware(ctx)
+	if mw := sendContextMiddleware(); mw != nil {
+		ctx = mw(ctx)
 	}
 
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, defaultCallTimeout)
+		ctx, cancel = context.WithTimeout(ctx, DefaultCallTimeout)
 		defer cancel()
 	}
 

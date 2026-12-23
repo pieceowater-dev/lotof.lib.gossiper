@@ -311,11 +311,15 @@ func RegisterClientUnaryInterceptor(i grpc.UnaryClientInterceptor) {
 
 // WithClientInterceptors is a dial option chaining every interceptor registered
 // via RegisterClientUnaryInterceptor, then extra, then the platform defaults
-// (a 60s deadline for calls without one, read-only retries on Unavailable).
-// Use it on connections dialled with grpc.NewClient directly (connection
-// pools, one-off clients) so they get exactly what CreateClient connections
-// get -- e.g. the service-auth token -- instead of silently going out without
-// it. Register first, dial after.
+// (a 60s deadline for calls without one, retries on Unavailable with
+// DefaultRetryPolicy). Use it on connections dialled with grpc.NewClient
+// directly (connection pools, one-off clients) so they get exactly what
+// CreateClient connections get -- e.g. the service-auth token -- instead of
+// silently going out without it. Register first, dial after.
+//
+// ClientDialOptions is the newer form: the same chain with a 10s default
+// deadline (DefaultCallTimeout), a chosen retry policy, keepalive and
+// tracing in one call.
 func WithClientInterceptors(extra ...grpc.UnaryClientInterceptor) grpc.DialOption {
 	chain := append(append(transport.ClientUnaryInterceptors(), extra...), transport.PlatformClientInterceptors()...)
 	return grpc.WithChainUnaryInterceptor(chain...)

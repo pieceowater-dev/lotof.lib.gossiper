@@ -103,8 +103,8 @@ func TestGRPCTransport_Send(t *testing.T) {
 			t.Fatal("expected a deadline to be set, got zero value")
 		}
 		remaining := time.Until(deadline)
-		if remaining <= 0 || remaining > defaultCallTimeout {
-			t.Errorf("expected remaining time in (0, %v], got %v", defaultCallTimeout, remaining)
+		if remaining <= 0 || remaining > DefaultCallTimeout {
+			t.Errorf("expected remaining time in (0, %v], got %v", DefaultCallTimeout, remaining)
 		}
 	})
 
