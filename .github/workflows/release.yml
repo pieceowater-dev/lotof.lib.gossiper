@@ -1,24 +1,32 @@
-name: Tag and Release
+name: Checks and release
+
+# Every push to main that does not carry [skip ci] runs the checks. A tag is
+# made only when the subject line of the pushed head commit asks for one
+# (audit P-02):
+#
+#   [release]        next patch, v2.X.Y -> v2.X.Y+1: fixes that change no behaviour
+#   [release minor]  next minor, v2.X.Y -> v2.X+1.0: new API or changed behaviour
+#
+# Everything else is checked and not released. What changed goes to
+# CHANGELOG.md first, behaviour changes under "Behaviour changed".
 
 on:
   push:
     branches:
       - main
 
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: true
+permissions:
+  contents: read
 
 jobs:
-  # Every one of the nineteen services builds against whatever this repo
-  # last tagged, so a bad tag here breaks all of them at once and there is
-  # no way to un-publish a Go module version. The same gates the services
-  # run therefore have to pass before a tag exists at all (audit I2).
-  # ubuntu-latest, not the self-hosted runner the nineteen services use:
-  # this repository is public, and an organisation runner group refuses
-  # public repositories unless someone turns that off deliberately. Public
-  # repositories also get GitHub-hosted minutes for free, which is why the
-  # tag job below kept working when the paid minutes ran out.
+  # Every service builds against whatever this repo tagged last, so a bad tag
+  # breaks all of them at once and a Go module version cannot be
+  # un-published. The same gates the services run therefore have to pass
+  # before a tag exists at all (audit I2).
+  # ubuntu-latest, not the self-hosted runner the services use: this
+  # repository is public, and an organisation runner group refuses public
+  # repositories unless someone turns that off deliberately. Public
+  # repositories also get GitHub-hosted minutes for free.
   checks:
     runs-on: ubuntu-latest
 
@@ -45,15 +53,19 @@ jobs:
             exit 1
           fi
 
-      - name: Install staticcheck
+      # staticcheck v0.8.1 and gosec v2.29.0 bundle an x/tools that cannot
+      # read the export data of Go 1.27.2 and later ("export data version 5
+      # is greater than maximum supported version 4"). staticcheck then
+      # fails, and gosec type-checks nothing and reports no issues at all.
+      # Both are built against a newer x/tools instead (same fix as the
+      # services' ci.yml).
+      - name: Install staticcheck and gosec
         run: |
-          # staticcheck v0.8.1 bundles an x/tools that cannot read Go 1.27.2's export data
-          # ("export data version 5 is greater than maximum supported version 4"); build it
-          # against a newer x/tools instead (same fix as the services' ci.yml).
           tmp="$(mktemp -d)"
-          (cd "$tmp" && go mod init sc >/dev/null 2>&1 \
-            && GOFLAGS=-mod=mod go get honnef.co/go/tools@v0.8.1 golang.org/x/tools@v0.51.0 \
-            && GOFLAGS=-mod=mod go build -o "$(go env GOPATH)/bin/staticcheck-xt51" honnef.co/go/tools/cmd/staticcheck)
+          (cd "$tmp" && go mod init tools >/dev/null 2>&1 \
+            && GOFLAGS=-mod=mod go get honnef.co/go/tools@v0.8.1 github.com/securego/gosec/v2@v2.29.0 golang.org/x/tools@v0.51.0 \
+            && GOFLAGS=-mod=mod go build -o "$(go env GOPATH)/bin/staticcheck-xt51" honnef.co/go/tools/cmd/staticcheck \
+            && GOFLAGS=-mod=mod go build -o "$(go env GOPATH)/bin/gosec-xt51" github.com/securego/gosec/v2/cmd/gosec)
           rm -rf "$tmp"
 
       - name: Lint
@@ -61,20 +73,21 @@ jobs:
           go vet ./...
           "$(go env GOPATH)/bin/staticcheck-xt51" ./...
 
-      - name: Install gosec
-        run: |
-          if [ ! -x "$(go env GOPATH)/bin/gosec" ]; then
-            go install github.com/securego/gosec/v2/cmd/gosec@v2.29.0
-          fi
-
       - name: Security scan
-        run: '"$(go env GOPATH)/bin/gosec" -exclude-generated -exclude=G115,G602 -quiet ./...'
+        run: |
+          # Without -quiet a package that fails to type-check is reported
+          # ("Golang errors"); fail on that too, so the scan can never pass
+          # by looking at nothing.
+          out="$("$(go env GOPATH)/bin/gosec-xt51" -exclude-generated -exclude=G115,G602 ./... 2>&1)" && rc=0 || rc=$?
+          echo "$out" | grep -v '^\[gosec\]' || true
+          if echo "$out" | grep -q 'Golang errors'; then
+            echo "::error::gosec could not type-check the code" >&2
+            exit 1
+          fi
+          exit "$rc"
 
       - name: Install govulncheck
-        run: |
-          if [ ! -x "$(go env GOPATH)/bin/govulncheck" ]; then
-            go install golang.org/x/vuln/cmd/govulncheck@v1.8.0
-          fi
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.8.0
 
       - name: Vulnerability scan
         run: "$(go env GOPATH)/bin/govulncheck ./..."
@@ -84,52 +97,76 @@ jobs:
 
   tag:
     needs: checks
+    # A cheap filter; the step below reads the subject line only.
+    if: contains(github.event.head_commit.message, '[release')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # One tag at a time, and never cancelled half-way.
+    concurrency:
+      group: release-tag
+      cancel-in-progress: false
 
     steps:
+      - name: Read the release request
+        id: request
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          subject="${MESSAGE%%$'\n'*}"
+          case "$subject" in
+            *"[release minor]"*) bump=minor ;;
+            *"[release]"*) bump=patch ;;
+            *) bump="" ;;
+          esac
+          echo "Subject: $subject"
+          echo "Bump: ${bump:-none}"
+          echo "bump=$bump" >> "$GITHUB_OUTPUT"
+
       - name: Checkout code
-        uses: actions/checkout@v3
+        if: steps.request.outputs.bump != ''
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
-      - name: Fetch all tags
+      - name: Tag the release
+        if: steps.request.outputs.bump != ''
+        env:
+          BUMP: ${{ steps.request.outputs.bump }}
+          SHA: ${{ github.sha }}
         run: |
-          git fetch --tags
+          git fetch --tags --force origin
 
-      - name: Get latest tag
-        id: get_tag
-        run: |
-          TAG=$(git tag --sort=-v:refname | head -n 1)
-          if [ -z "$TAG" ]; then
-            TAG="v0.0.0"
+          done_as="$(git tag --points-at "$SHA" --list 'v2.*' | head -n 1)"
+          if [ -n "$done_as" ]; then
+            echo "$SHA is already released as $done_as"
+            exit 0
           fi
-          echo "Latest tag is $TAG"
-          echo "LATEST_TAG=${TAG}" >> $GITHUB_ENV
 
-      - name: Increment patch version
-        id: increment_patch
-        run: |
-          TAG="${{ env.LATEST_TAG }}"
-          echo "Current tag: $TAG"
-          VERSION=${TAG#v}
-          echo "Version without 'v': $VERSION"
-          IFS='.' read -r -a VERSION_ARRAY <<< "$VERSION"
-          echo "Version array: ${VERSION_ARRAY[@]}"
-          PATCH=$((VERSION_ARRAY[2] + 1))
-          echo "New patch version: $PATCH"
-          NEW_TAG="v${VERSION_ARRAY[0]}.${VERSION_ARRAY[1]}.$PATCH"
-          echo "New tag: $NEW_TAG"
-          echo "NEW_TAG=${NEW_TAG}" >> $GITHUB_ENV
-
-      - name: Check if tag exists
-        id: check_tag
-        run: |
-          echo "Checking if tag ${{ env.NEW_TAG }} exists..."
-          if git ls-remote --tags origin | grep "${{ env.NEW_TAG }}" >/dev/null 2>&1; then
-            echo "Tag ${{ env.NEW_TAG }} already exists."
+          latest="$(git tag --list 'v2.*' --sort=-v:refname | head -n 1)"
+          if [ -z "$latest" ]; then
+            echo "::error::no v2 tag to count from" >&2
+            exit 1
+          fi
+          # Never tag a commit that is not ahead of the last release.
+          if ! git merge-base --is-ancestor "$(git rev-list -n 1 "$latest")" "$SHA"; then
+            echo "::error::$SHA is not ahead of $latest; a newer commit is already released" >&2
             exit 1
           fi
 
-      - name: Create new tag
-        run: |
-          echo "Creating new tag ${{ env.NEW_TAG }}"
-          git tag ${{ env.NEW_TAG }}
-          git push origin ${{ env.NEW_TAG }}
+          IFS=. read -r major minor patch <<< "${latest#v}"
+          case "$BUMP" in
+            minor) next="v${major}.$((minor + 1)).0" ;;
+            patch) next="v${major}.${minor}.$((patch + 1))" ;;
+            *) echo "::error::unknown bump $BUMP" >&2; exit 1 ;;
+          esac
+
+          if git ls-remote --exit-code --tags origin "refs/tags/$next" > /dev/null; then
+            echo "::error::tag $next already exists" >&2
+            exit 1
+          fi
+
+          git tag "$next" "$SHA"
+          git push origin "refs/tags/$next"
+          echo "Released $next ($BUMP) at $SHA" | tee -a "$GITHUB_STEP_SUMMARY"
