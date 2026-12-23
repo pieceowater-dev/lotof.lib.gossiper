@@ -6,10 +6,12 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health"
 	healthgrpc "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/reflection"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -49,6 +51,42 @@ func grpcReflectionEnabled() bool {
 	return false
 }
 
+// streamExemptPrefixes are the streaming methods every server may serve
+// without a stream guard: the health service (Watch) and server reflection,
+// which the unary service-auth call sites exempt as well.
+var streamExemptPrefixes = []string{"/grpc.health.v1.Health/", "/grpc.reflection."}
+
+// refuseUnguardedStreams stands in for a stream guard when the server was
+// given none. The interceptors handed to NewGRPCServer are unary and cannot
+// check a stream, so rather than serve a streaming RPC unchecked the server
+// refuses it. Health and reflection streams stay open.
+func refuseUnguardedStreams() grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		for _, p := range streamExemptPrefixes {
+			if strings.HasPrefix(info.FullMethod, p) {
+				return handler(srv, ss)
+			}
+		}
+		return status.Error(codes.Unimplemented, "streaming calls are not enabled on this server: build it with NewGRPCServerWithConfig and a ServiceAuth")
+	}
+}
+
+// GRPCServerConfig is the explicit form of NewGRPCServer's arguments.
+type GRPCServerConfig struct {
+	// ServiceAuth checks the service-to-service token on unary and streaming
+	// calls alike (see NewServiceAuth). It runs right after recovery and
+	// error sanitizing, before Unary and Stream.
+	ServiceAuth *ServiceAuth
+	// Unary interceptors run after ServiceAuth, in the given order.
+	Unary []grpc.UnaryServerInterceptor
+	// Stream interceptors run after ServiceAuth, in the given order.
+	//
+	// With neither ServiceAuth nor Stream set, streaming calls other than
+	// health and reflection are refused with codes.Unimplemented: nothing
+	// would check them.
+	Stream []grpc.StreamServerInterceptor
+}
+
 // NewGRPCServer builds an inbound gRPC server with the baseline every LOTOF
 // service needs, so it can't drift between repositories:
 //
@@ -64,9 +102,41 @@ func grpcReflectionEnabled() bool {
 //   - MaxRecvMsgSize 8MB and MaxConcurrentStreams 256;
 //   - server reflection, only when GRPC_REFLECTION_ENABLED is true (dev).
 //
+// `interceptors` are unary, so they cannot guard a streaming call: streaming
+// RPCs other than health and reflection are refused (codes.Unimplemented).
+// A service that serves streams uses NewGRPCServerWithConfig with a
+// ServiceAuth, which checks unary and streaming calls with the same rule.
+//
 // Register the service's own handlers on the returned server as usual.
 func NewGRPCServer(interceptors ...grpc.UnaryServerInterceptor) (*grpc.Server, *health.Server) {
-	chain := append([]grpc.UnaryServerInterceptor{RecoveryUnaryServerInterceptor(), ErrorSanitizerUnaryServerInterceptor()}, interceptors...)
+	return NewGRPCServerWithConfig(GRPCServerConfig{Unary: interceptors})
+}
+
+// NewGRPCServerWithConfig is NewGRPCServer with the service-to-service check
+// on both interceptor chains:
+//
+//	auth, err := gossiper.NewServiceAuth(secret, mode, "/grpc.health.v1.Health/", "/grpc.reflection.")
+//	if err != nil { return err }
+//	server, health := gossiper.NewGRPCServerWithConfig(gossiper.GRPCServerConfig{
+//		ServiceAuth: auth,
+//		Unary:       []grpc.UnaryServerInterceptor{ /* the service's own */ },
+//	})
+//
+// Unary chain: recovery, error sanitizer, ServiceAuth, Unary. Stream chain:
+// recovery, error sanitizer, ServiceAuth, Stream (or the refusal described on
+// GRPCServerConfig.Stream). Everything else is as in NewGRPCServer.
+func NewGRPCServerWithConfig(cfg GRPCServerConfig) (*grpc.Server, *health.Server) {
+	unary := []grpc.UnaryServerInterceptor{RecoveryUnaryServerInterceptor(), ErrorSanitizerUnaryServerInterceptor()}
+	stream := []grpc.StreamServerInterceptor{RecoveryStreamServerInterceptor(), ErrorSanitizerStreamServerInterceptor()}
+	if cfg.ServiceAuth != nil {
+		unary = append(unary, cfg.ServiceAuth.Unary())
+		stream = append(stream, cfg.ServiceAuth.Stream())
+	}
+	unary = append(unary, cfg.Unary...)
+	if cfg.ServiceAuth == nil && len(cfg.Stream) == 0 {
+		stream = append(stream, refuseUnguardedStreams())
+	}
+	stream = append(stream, cfg.Stream...)
 
 	server := grpc.NewServer(
 		grpc.KeepaliveParams(keepalive.ServerParameters{
@@ -83,8 +153,8 @@ func NewGRPCServer(interceptors ...grpc.UnaryServerInterceptor) (*grpc.Server, *
 		}),
 		grpc.MaxRecvMsgSize(grpcServerMaxRecvMsgSize),
 		grpc.MaxConcurrentStreams(grpcServerMaxConcurrentStreams),
-		grpc.ChainUnaryInterceptor(chain...),
-		grpc.ChainStreamInterceptor(ErrorSanitizerStreamServerInterceptor()),
+		grpc.ChainUnaryInterceptor(unary...),
+		grpc.ChainStreamInterceptor(stream...),
 	)
 
 	healthServer := health.NewServer()

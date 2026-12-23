@@ -82,6 +82,13 @@ func RecoveryUnaryServerInterceptor() grpc.UnaryServerInterceptor {
 	return grpcServ.RecoveryUnaryServerInterceptor()
 }
 
+// RecoveryStreamServerInterceptor is RecoveryUnaryServerInterceptor for
+// streaming RPCs. NewGRPCServer and NewGRPCServerWithConfig install it first
+// on the stream chain.
+func RecoveryStreamServerInterceptor() grpc.StreamServerInterceptor {
+	return grpcServ.RecoveryStreamServerInterceptor()
+}
+
 // InitLogger sets the global slog logger to JSON output on stderr.
 // Call once at the top of main() so all log output is structured and
 // compatible with log aggregators (CloudWatch, Loki, etc.).

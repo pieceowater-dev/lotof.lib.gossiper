@@ -2,6 +2,7 @@ package gossiper
 
 import (
 	"context"
+	"crypto/subtle"
 	"log/slog"
 	"os"
 	"strings"
@@ -123,62 +124,114 @@ func ServiceAuthServerInterceptorWithMode(secret, mode string, exemptPrefixes ..
 //     logged and allowed (ServiceAuthReport). Any other mode value, including
 //     "", means enforce -- a typo must not silently turn the check off.
 func NewServiceAuthServerInterceptor(secret, mode string, exemptPrefixes ...string) (grpc.UnaryServerInterceptor, error) {
+	auth, err := NewServiceAuth(secret, mode, exemptPrefixes...)
+	if err != nil {
+		return nil, err
+	}
+	return auth.Unary(), nil
+}
+
+// NewServiceAuthStreamServerInterceptor is NewServiceAuthServerInterceptor for
+// streaming RPCs: the same secret rule, modes and exempt prefixes.
+func NewServiceAuthStreamServerInterceptor(secret, mode string, exemptPrefixes ...string) (grpc.StreamServerInterceptor, error) {
+	auth, err := NewServiceAuth(secret, mode, exemptPrefixes...)
+	if err != nil {
+		return nil, err
+	}
+	return auth.Stream(), nil
+}
+
+// ServiceAuth is the service-to-service check built once, so unary and
+// streaming calls are held to exactly the same rule. Hand it to
+// NewGRPCServerWithConfig (GRPCServerConfig.ServiceAuth), which puts it on
+// both interceptor chains; Unary and Stream are there for servers assembled
+// by hand.
+type ServiceAuth struct {
+	secret string
+	report bool
+	exempt []string
+}
+
+// NewServiceAuth checks the ServiceAuthMetadataKey metadata against secret,
+// with the rules of NewServiceAuthServerInterceptor: an empty secret is a
+// *MissingSecretError outside development (a no-op inside it), exemptPrefixes
+// pass without a token, mode ServiceAuthReport logs instead of refusing and
+// any other mode enforces.
+func NewServiceAuth(secret, mode string, exemptPrefixes ...string) (*ServiceAuth, error) {
 	if secret == "" && ServiceAuthSecretRequired(os.Getenv("ENVIRONMENT")) {
 		return nil, &MissingSecretError{Variable: "SERVICE_AUTH_SECRET"}
 	}
-	return serviceAuthInterceptor(secret, mode, exemptPrefixes), nil
+	return &ServiceAuth{secret: secret, report: mode == ServiceAuthReport, exempt: append([]string(nil), exemptPrefixes...)}, nil
 }
 
-func serviceAuthInterceptor(secret, mode string, exemptPrefixes []string) grpc.UnaryServerInterceptor {
-	report := mode == ServiceAuthReport
+// Unary is the check as a unary server interceptor.
+func (a *ServiceAuth) Unary() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		if secret == "" {
-			return handler(ctx, req)
+		if err := a.check(ctx, info.FullMethod); err != nil {
+			return nil, err
 		}
-		for _, p := range exemptPrefixes {
-			if p != "" && strings.HasPrefix(info.FullMethod, p) {
-				return handler(ctx, req)
-			}
-		}
-		md, _ := metadata.FromIncomingContext(ctx)
-		got := ""
-		if v := md.Get(ServiceAuthMetadataKey); len(v) > 0 {
-			got = v[0]
-		}
-		if subtleConstEq(got, secret) {
-			return handler(ctx, req)
-		}
-		if report {
-			reason := "invalid token"
-			if got == "" {
-				reason = "missing token"
-			}
-			caller := ""
-			if p, ok := peer.FromContext(ctx); ok && p.Addr != nil {
-				caller = p.Addr.String()
-			}
-			slog.Warn("service auth: call without a valid token (report mode, allowed)",
-				slog.String("method", info.FullMethod),
-				slog.String("reason", reason),
-				slog.String("peer", caller),
-			)
-			return handler(ctx, req)
-		}
-		return nil, status.Error(codes.Unauthenticated, "service auth: missing or invalid "+ServiceAuthMetadataKey)
+		return handler(ctx, req)
 	}
 }
 
-// subtleConstEq is a length-independent constant-time-ish string compare that
-// avoids importing crypto/subtle's []byte dance at call sites.
-func subtleConstEq(a, b string) bool {
-	if len(a) != len(b) {
-		return false
+// Stream is the check as a stream server interceptor. It runs once, when the
+// stream opens, on the metadata the caller sent with it.
+func (a *ServiceAuth) Stream() grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if err := a.check(ss.Context(), info.FullMethod); err != nil {
+			return err
+		}
+		return handler(srv, ss)
 	}
-	var v byte
-	for i := 0; i < len(a); i++ {
-		v |= a[i] ^ b[i]
+}
+
+// check is the rule itself. A nil ServiceAuth (an error from NewServiceAuth
+// that was ignored) refuses every call: failing loudly beats running without
+// the check.
+func (a *ServiceAuth) check(ctx context.Context, method string) error {
+	if a == nil {
+		return status.Error(codes.Unauthenticated, "service auth: not configured")
 	}
-	return v == 0
+	if a.secret == "" {
+		return nil
+	}
+	for _, p := range a.exempt {
+		if p != "" && strings.HasPrefix(method, p) {
+			return nil
+		}
+	}
+	md, _ := metadata.FromIncomingContext(ctx)
+	got := ""
+	if v := md.Get(ServiceAuthMetadataKey); len(v) > 0 {
+		got = v[0]
+	}
+	if secretsEqual(got, a.secret) {
+		return nil
+	}
+	if a.report {
+		reason := "invalid token"
+		if got == "" {
+			reason = "missing token"
+		}
+		caller := ""
+		if p, ok := peer.FromContext(ctx); ok && p.Addr != nil {
+			caller = p.Addr.String()
+		}
+		slog.Warn("service auth: call without a valid token (report mode, allowed)",
+			slog.String("method", method),
+			slog.String("reason", reason),
+			slog.String("peer", caller),
+		)
+		return nil
+	}
+	return status.Error(codes.Unauthenticated, "service auth: missing or invalid "+ServiceAuthMetadataKey)
+}
+
+// secretsEqual compares a presented secret with the expected one in constant
+// time (crypto/subtle). Only a length difference returns early, and the
+// length of the secret is not what protects it.
+func secretsEqual(got, want string) bool {
+	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
 }
 
 // SecretEnv is RequireSecretEnv for callers that cannot handle the error: when

@@ -33,6 +33,25 @@ func RecoveryUnaryServerInterceptor() grpc.UnaryServerInterceptor {
 	}
 }
 
+// RecoveryStreamServerInterceptor is RecoveryUnaryServerInterceptor for
+// streaming RPCs: a panic in a stream handler (or an interceptor after this
+// one) ends that stream with codes.Internal instead of the process.
+func RecoveryStreamServerInterceptor() grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("recovered from panic in gRPC stream handler",
+					slog.String("method", info.FullMethod),
+					slog.Any("panic", r),
+					slog.String("stack", string(debug.Stack())),
+				)
+				err = status.Errorf(codes.Internal, "internal error")
+			}
+		}()
+		return handler(srv, ss)
+	}
+}
+
 type Server struct {
 	Port      string
 	Server    *grpc.Server
