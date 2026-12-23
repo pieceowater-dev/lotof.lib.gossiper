@@ -33,6 +33,12 @@ type Config struct {
 	OtlpEndpoint string
 	SampleRatio  float64
 	LogLevel     slog.Level
+	// LogFormat is LogFormatJSON or LogFormatText. Empty means LogFormatFor
+	// (LOG_FORMAT, else text in development and JSON everywhere else).
+	LogFormat string
+	// KeepPII switches off the e-mail and phone masking of the logger. It is
+	// honoured only when Environment is a development value (IsDevelopment).
+	KeepPII bool
 }
 
 type ctxKey string
@@ -43,7 +49,10 @@ const (
 	ctxKeyUser      ctxKey = "user"
 )
 
-// Init sets up the tracer provider and a JSON structured logger.
+// Init sets up the tracer provider and the structured logger, and makes the
+// logger slog's default. The logger writes JSON lines to stdout (text in
+// development, see Config.LogFormat) and masks e-mail addresses and phone
+// numbers in messages and string attributes (see MaskPII).
 // Returns logger, tracer, shutdown func, and any init error.
 // On error the caller should fall back to slog.Default() and a noop tracer.
 //
@@ -87,9 +96,15 @@ func Init(ctx context.Context, cfg Config) (*slog.Logger, trace.Tracer, func(con
 		propagation.Baggage{},
 	))
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+	format := cfg.LogFormat
+	if format == "" {
+		format = LogFormatFor(cfg.Environment)
+	}
+	logger := slog.New(NewLogHandler(os.Stdout, LogOptions{
+		Format:    format,
 		Level:     cfg.LogLevel,
 		AddSource: true,
+		KeepPII:   cfg.KeepPII && IsDevelopment(cfg.Environment),
 	})).With("service", cfg.ServiceName, "environment", cfg.Environment)
 
 	slog.SetDefault(logger)

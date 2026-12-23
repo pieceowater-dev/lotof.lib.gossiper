@@ -3,33 +3,51 @@ package pg
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"os"
+	"reflect"
+	"strings"
+	"time"
+
 	"github.com/pieceowater-dev/lotof.lib.gossiper/v2/internal/dbtx"
+	"github.com/pieceowater-dev/lotof.lib.gossiper/v2/internal/generic"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
-	"log"
-	"os"
-	"reflect"
-	"time"
-
-	"github.com/pieceowater-dev/lotof.lib.gossiper/v2/internal/generic"
 )
 
 type Postgres struct {
 	db *gorm.DB
 }
 
-// NewPostgres initializes the Postgres instance with a configurable logger
+// NewPostgres opens the database like OpenPostgres, but stops the process
+// (exit status 1, after logging the reason) when it cannot. Kept with this
+// behavior for existing callers, which carry on with a nil handle when the
+// constructor returns an error: dying here is what keeps them from a nil
+// panic later. New code uses OpenPostgres and exits from main.
 func NewPostgres(dsn string, enableLogs bool, autoMigrateEntities []any) *Postgres {
+	p, err := OpenPostgres(dsn, enableLogs, autoMigrateEntities)
+	if err != nil {
+		slog.Error("postgres: cannot start, stopping the process", slog.Any("error", err))
+		os.Exit(1)
+	}
+	return p
+}
+
+// OpenPostgres connects, pings and AutoMigrates autoMigrateEntities, and
+// returns an error instead of stopping the process. With enableLogs every
+// SQL statement is logged through slog (so the PII masking of the
+// platform's log handler applies to the values in it).
+func OpenPostgres(dsn string, enableLogs bool, autoMigrateEntities []any) (*Postgres, error) {
 	var newLogger logger.Interface
 	if enableLogs {
 		newLogger = logger.New(
-			log.New(os.Stdout, "\r\n", log.LstdFlags),
+			slogWriter{},
 			logger.Config{
 				SlowThreshold:             200 * time.Millisecond,
 				LogLevel:                  logger.Info,
 				IgnoreRecordNotFoundError: true,
-				Colorful:                  true,
+				Colorful:                  false,
 			},
 		)
 	} else {
@@ -53,15 +71,16 @@ func NewPostgres(dsn string, enableLogs bool, autoMigrateEntities []any) *Postgr
 		Logger: newLogger,
 	})
 	if err != nil {
-		log.Fatalf("Failed to connect to PostgreSQL: %v", err)
+		return nil, fmt.Errorf("failed to connect to PostgreSQL: %w", err)
 	}
 
 	sqlDB, err := db.DB()
 	if err != nil {
-		log.Fatalf("Failed to get db instance: %v", err)
+		return nil, fmt.Errorf("failed to get db instance: %w", err)
 	}
 	if err := sqlDB.Ping(); err != nil {
-		log.Fatalf("Failed to ping PostgreSQL: %v", err)
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("failed to ping PostgreSQL: %w", err)
 	}
 	sqlDB.SetMaxOpenConns(25)
 	sqlDB.SetMaxIdleConns(10)
@@ -69,11 +88,19 @@ func NewPostgres(dsn string, enableLogs bool, autoMigrateEntities []any) *Postgr
 
 	for _, entity := range autoMigrateEntities {
 		if err := db.AutoMigrate(entity); err != nil {
-			log.Fatalf("failed to auto-migrate entity: %v", err)
+			_ = sqlDB.Close()
+			return nil, fmt.Errorf("failed to auto-migrate entity %T: %w", entity, err)
 		}
 	}
 
-	return &Postgres{db: db}
+	return &Postgres{db: db}, nil
+}
+
+// slogWriter is GORM's log writer on top of the default slog logger.
+type slogWriter struct{}
+
+func (slogWriter) Printf(format string, args ...any) {
+	slog.Info(strings.TrimSpace(fmt.Sprintf(format, args...)), slog.String("component", "gorm"))
 }
 
 // GetDB returns the GORM database instance
@@ -207,7 +234,7 @@ func (p *Postgres) MigrateTenants(schemas []string, autoMigrateEntities []any) e
 		if err != nil {
 			return err
 		}
-		log.Println("Tenant migrated:", schema)
+		slog.Info("tenant migrated", slog.String("schema", schema))
 	}
 
 	return nil

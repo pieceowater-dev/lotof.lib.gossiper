@@ -123,3 +123,13 @@ func TestRegisterTransportContextMiddleware(t *testing.T) {
 		return ctx
 	})
 }
+
+func TestOpenDB_ReturnsANilInterfaceOnError(t *testing.T) {
+	db, err := OpenDB(PostgresDB, "host=127.0.0.1 port=1 user=nobody dbname=nothing sslmode=disable connect_timeout=2", false, nil)
+	if err == nil || db != nil {
+		t.Fatalf("an unreachable database must give (nil, err), got %v, %v", db, err)
+	}
+	if _, err := OpenDB(DatabaseType(42), "", false, nil); err == nil {
+		t.Fatal("an unknown database type must be an error")
+	}
+}

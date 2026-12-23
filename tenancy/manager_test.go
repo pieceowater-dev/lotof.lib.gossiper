@@ -78,12 +78,26 @@ func TestManager_EnsureAppTenantNeedsBothIDs(t *testing.T) {
 	}
 }
 
-func TestManager_SyncTenantRejectsBadSecretWithoutTouchingTheDatabase(t *testing.T) {
+func TestManager_SyncTenantRejectsBadNamespaceWithoutTouchingTheDatabase(t *testing.T) {
 	synced := false
-	m := NewManager(ManagerConfig{AppBundleSecret: "short", OnSynced: func(string) { synced = true }})
-	// A nil database would panic if reached; the secret check comes first.
-	if m.SyncTenant(nilDB{}, &EncryptedTenant{Namespace: "ns"}) || synced {
-		t.Fatal("a secret that is not 32 bytes must fail the sync")
+	m := NewManager(ManagerConfig{OnSynced: func(string) { synced = true }})
+	// A nil *gorm.DB would panic if reached; the name check comes first.
+	for _, ns := range []string{"", "bad name", "ns; DROP SCHEMA public"} {
+		if m.SyncTenant(nilDB{}, &EncryptedTenant{Namespace: ns}) || synced {
+			t.Fatalf("namespace %q must fail the sync before the database", ns)
+		}
+	}
+	if m.SyncTenant(nil, &EncryptedTenant{Namespace: "ns"}) || m.SyncTenant(nilDB{}, nil) || synced {
+		t.Fatal("a missing database or tenant must fail the sync, not panic")
+	}
+}
+
+func TestManager_SyncTenantNeedsNoSecret(t *testing.T) {
+	// AppBundleSecret is deprecated and unused: a wrong one does not matter,
+	// and the sync reaches the database (here: refuses the nil handle).
+	m := NewManager(ManagerConfig{AppBundleSecret: "short"})
+	if m.SyncTenant(nilDB{}, &EncryptedTenant{Namespace: "ns", Credentials: "garbage"}) {
+		t.Fatal("a nil database handle must fail the sync")
 	}
 }
 

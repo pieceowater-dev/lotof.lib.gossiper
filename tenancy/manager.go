@@ -3,7 +3,6 @@ package tenancy
 import (
 	"context"
 	"fmt"
-	"log"
 	"log/slog"
 	"os"
 	"sync"
@@ -19,8 +18,8 @@ import (
 // (gossiper.Database).
 type Database = pgdb.Database
 
-// EncryptedTenant is a namespace together with its encrypted schema
-// credentials, as Hub hands them out (gossiper.EncryptedTenant).
+// EncryptedTenant is a namespace as Hub hands it out (gossiper.EncryptedTenant).
+// Only Namespace is used; Credentials is ignored since v2.1.0.
 type EncryptedTenant = tenant.EncryptedTenant
 
 // Hub is the part of the platform's tenant registry a service talks to. The
@@ -28,7 +27,7 @@ type EncryptedTenant = tenant.EncryptedTenant
 // this and the provisioning logic stays here.
 type Hub interface {
 	// Tenants lists the namespaces registered for this app
-	// (GatewayNamespacesByApp), credentials still encrypted.
+	// (GatewayNamespacesByApp). Only Namespace is read.
 	Tenants(ctx context.Context) ([]EncryptedTenant, error)
 	// EnsureAppTenant asks Hub to provision this app's tenant schema for a
 	// namespace the given user genuinely belongs to, without recording an app
@@ -42,7 +41,11 @@ type ManagerConfig struct {
 	ServiceName string
 	// AppBundleName is only used for log lines.
 	AppBundleName string
-	// AppBundleSecret is the 32-byte key tenant credentials are encrypted with.
+	// AppBundleSecret was the 32-byte key tenant credentials were encrypted
+	// with.
+	//
+	// Deprecated: unused since v2.1.0; the manager creates schemas only and
+	// never reads tenant credentials. Setting it changes nothing.
 	AppBundleSecret string
 
 	// DatabaseDSN, DebugSQL open the connection the warmup migrates through,
@@ -74,7 +77,7 @@ type ManagerConfig struct {
 	// indexes, anything that manages its own connection).
 	AfterSchema func(ctx context.Context, db Database, namespace string) error
 
-	// OnSynced is called after a tenant's schema and role were created.
+	// OnSynced is called after a tenant's schema was found or created.
 	OnSynced func(namespace string)
 }
 
@@ -175,27 +178,50 @@ func (m *Manager) Status(ctx context.Context, database Database, namespace strin
 	return ready, appliedVersion, targetVersion, nil
 }
 
-// SyncTenant creates the PostgreSQL schema (and role) for one tenant from its
-// encrypted credentials.
+// SyncTenant makes sure the tenant's PostgreSQL schema exists, creating it
+// when it is missing, and then calls OnSynced. It needs no credentials and
+// no CREATEROLE: since v2.1.0 no per-tenant role is created and nothing is
+// granted (t.Credentials is ignored). It reports false when the schema could
+// not be ensured; the reason is logged.
 func (m *Manager) SyncTenant(database Database, t *EncryptedTenant) bool {
-	log.Printf("[SyncTenant] Starting schema sync for namespace: %s", t.Namespace)
+	return m.syncTenant(context.Background(), database, t)
+}
 
-	tm, err := tenant.NewTenantManager(database.GetDB(), m.cfg.AppBundleSecret)
-	if err != nil {
-		log.Printf("[SyncTenant] Failed to create TenantManager: %v", err)
+func (m *Manager) syncTenant(ctx context.Context, database Database, t *EncryptedTenant) bool {
+	if t == nil {
 		return false
 	}
-
-	if err := tm.SyncTenants(&[]EncryptedTenant{*t}); err != nil {
-		log.Printf("[SyncTenant] Failed to sync tenant '%s': %v", t.Namespace, err)
+	logger := m.logger(t.Namespace)
+	if database == nil {
+		logger.Error("tenant schema sync failed", slog.String("error", "no database"))
+		return false
+	}
+	if err := tenant.EnsureSchema(ctx, database.GetDB(), t.Namespace); err != nil {
+		logger.Error("tenant schema sync failed", slog.Any("error", err))
 		return false
 	}
 
 	if m.cfg.OnSynced != nil {
 		m.cfg.OnSynced(t.Namespace)
 	}
-	log.Printf("[SyncTenant] Successfully synced schema for namespace: %s", t.Namespace)
+	logger.Debug("tenant schema in place")
 	return true
+}
+
+// logger is the default logger with this manager's service, app and the
+// namespace attached.
+func (m *Manager) logger(namespace string) *slog.Logger {
+	l := slog.Default()
+	if m.cfg.ServiceName != "" {
+		l = l.With(slog.String("service", m.cfg.ServiceName))
+	}
+	if m.cfg.AppBundleName != "" {
+		l = l.With(slog.String("app", m.cfg.AppBundleName))
+	}
+	if namespace != "" {
+		l = l.With(slog.String("namespace", namespace))
+	}
+	return l
 }
 
 // MigrateTenant syncs the tenant's schema and runs migrateFn under an
@@ -225,8 +251,8 @@ func (m *Manager) MigrateTenant(ctx context.Context, database Database, t *Encry
 		go func() {
 			defer cancel()
 			call.err = m.tenantControl(database).Migrate(detached, namespace,
-				func(context.Context) error {
-					if !m.SyncTenant(database, t) {
+				func(ctx context.Context) error {
+					if !m.syncTenant(ctx, database, t) {
 						return fmt.Errorf("sync tenant failed for namespace %q", namespace)
 					}
 					return nil
@@ -311,7 +337,10 @@ func (m *Manager) openDB() (Database, error) {
 	if m.cfg.OpenDB != nil {
 		database, err = m.cfg.OpenDB()
 	} else {
-		database, err = pgdb.New(m.cfg.DatabaseDSN, m.cfg.DebugSQL, m.models()).Create(pgdb.PostgresDB)
+		// Open, not Create: a database that cannot be reached during a
+		// warmup pass is logged and retried on the next pass, as
+		// ConfigTenants documents, instead of stopping the process.
+		database, err = pgdb.New(m.cfg.DatabaseDSN, m.cfg.DebugSQL, m.models()).Open(pgdb.PostgresDB)
 	}
 	if err != nil {
 		return nil, err
@@ -324,11 +353,12 @@ func (m *Manager) openDB() (Database, error) {
 // provisions (creates schema + AutoMigrate) each one. A failure is logged,
 // not fatal: schemas are also created on demand through NewTenant.
 func (m *Manager) ConfigTenants() {
-	log.Printf("=== ConfigTenants: Starting namespace discovery and schema initialization ===")
+	logger := m.logger("")
+	logger.Info("tenant warmup: discovering namespaces")
 
 	defer func() {
 		if r := recover(); r != nil {
-			log.Printf("ConfigTenants recovered from panic: %v", r)
+			logger.Error("tenant warmup: recovered from panic", slog.Any("panic", r))
 		}
 	}()
 
@@ -338,30 +368,28 @@ func (m *Manager) ConfigTenants() {
 
 	ctx := context.Background()
 
-	log.Printf("[ConfigTenants] Requesting namespaces for app bundle: '%s'", m.cfg.AppBundleName)
 	tenants, err := m.cfg.Hub.Tenants(ctx)
 	if err != nil {
-		log.Printf("[ConfigTenants] Error requesting namespaces: %v", err)
-		log.Printf("[ConfigTenants] Not critical -- schemas will be created on-demand via NewTenant gRPC endpoint")
+		logger.Warn("tenant warmup: could not list namespaces; schemas are still created on demand through NewTenant", slog.Any("error", err))
 		return
 	}
 
 	count := len(tenants)
-	log.Printf("[ConfigTenants] Received %d namespace(s) from Hub Gateway", count)
 	if count == 0 {
-		log.Printf("[ConfigTenants] No existing namespaces for app '%s' -- schemas will be created on first access", m.cfg.AppBundleName)
+		logger.Info("tenant warmup: no namespaces yet; schemas are created on first access")
 		return
 	}
 
 	database, err := m.openDB()
 	if err != nil {
-		log.Printf("[ConfigTenants] Failed to create database instance: %v", err)
+		logger.Error("tenant warmup: could not open the database", slog.Any("error", err))
 		return
 	}
 
+	migrated, current, failed := 0, 0, 0
 	for i := range tenants {
 		t := tenants[i]
-		log.Printf("[ConfigTenants] [%d/%d] Processing namespace: '%s'", i+1, count, t.Namespace)
+		tl := m.logger(t.Namespace)
 
 		// A tenant that is already at the target version is only registered with this pod. Running
 		// AutoMigrate over it again flips its status to "running" for the whole migration, and the
@@ -369,7 +397,8 @@ func (m *Manager) ConfigTenants() {
 		// every warmup pass, for every tenant, for nothing.
 		if ready, _, _, statusErr := m.Status(ctx, database, t.Namespace); statusErr == nil && ready {
 			if m.SyncTenant(database, &t) {
-				log.Printf("[ConfigTenants] Namespace '%s' is already at the target version, not migrating", t.Namespace)
+				tl.Debug("tenant warmup: already at the target version, not migrating")
+				current++
 				continue
 			}
 		}
@@ -378,13 +407,20 @@ func (m *Manager) ConfigTenants() {
 			return m.MigrateSchema(ctx, database, namespace, nil, nil)
 		})
 		if err != nil {
-			log.Printf("[ConfigTenants] Migration failed for namespace '%s': %v", t.Namespace, err)
+			tl.Error("tenant warmup: migration failed", slog.Any("error", err))
+			failed++
 			continue
 		}
-		log.Printf("[ConfigTenants] AutoMigrate completed for namespace: '%s'", t.Namespace)
+		tl.Info("tenant warmup: migrated")
+		migrated++
 	}
 
-	log.Printf("=== ConfigTenants: Warmup finished for %d namespace(s) ===", count)
+	logger.Info("tenant warmup: finished",
+		slog.Int("namespaces", count),
+		slog.Int("current", current),
+		slog.Int("migrated", migrated),
+		slog.Int("failed", failed),
+	)
 }
 
 // TriggerWarmupAsync re-discovers this app's namespaces in the background:

@@ -37,9 +37,24 @@ const (
 // - dbType: The type of database (e.g., PostgresDB).
 // - dsn: The data source name for connecting to the database.
 // - enableLogs: Whether to enable logging for the database.
-// Returns a `Database` interface or an error if initialization fails.
+// Returns a `Database` interface, or an error for an unknown dbType. When
+// the database cannot be reached or migrated it logs the reason and stops
+// the process (exit status 1), as it always has; OpenDB returns that error
+// instead. NewDB keeps this behavior until every service exits from main on
+// a database error, then it goes away (audit P-01).
 func NewDB(dbType DatabaseType, dsn string, enableLogs bool, autoMigrateModels []any) (Database, error) {
 	return db.New(dsn, enableLogs, autoMigrateModels).Create(dbType)
+}
+
+// OpenDB is NewDB returning every failure -- connect, ping, AutoMigrate --
+// as an error instead of stopping the process, so main decides:
+//
+//	database, err := gossiper.OpenDB(gossiper.PostgresDB, dsn, debugSQL, models)
+//	if err != nil {
+//		return nil, fmt.Errorf("database: %w", err) // NewApp fails, appkit.RunE exits 1
+//	}
+func OpenDB(dbType DatabaseType, dsn string, enableLogs bool, autoMigrateModels []any) (Database, error) {
+	return db.New(dsn, enableLogs, autoMigrateModels).Open(dbType)
 }
 
 // ServerManager aliases the server manager for managing multiple servers.
@@ -89,12 +104,14 @@ func RecoveryStreamServerInterceptor() grpc.StreamServerInterceptor {
 	return grpcServ.RecoveryStreamServerInterceptor()
 }
 
-// InitLogger sets the global slog logger to JSON output on stderr.
+// InitLogger sets the global slog logger to JSON output on stderr, with
+// e-mail addresses and phone numbers masked (observability.MaskPII).
 // Call once at the top of main() so all log output is structured and
 // compatible with log aggregators (CloudWatch, Loki, etc.).
 func InitLogger() {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
-		Level: slog.LevelInfo,
+	slog.SetDefault(slog.New(observability.NewLogHandler(os.Stderr, observability.LogOptions{
+		Format: observability.LogFormatJSON,
+		Level:  slog.LevelInfo,
 	})))
 }
 
@@ -183,16 +200,28 @@ func ToSnakeCase(s string) string {
 
 type ITenantManager = tenant.ITenantManager
 type TenantManager = tenant.Manager
+
+// EncryptedTenant is a namespace as Hub hands it out. Only Namespace is used;
+// Credentials is ignored since v2.1.0 (see its doc).
 type EncryptedTenant = tenant.EncryptedTenant
 
-//type RawTenant struct {
-//	database string // Schema name / namespace name
-//	username string
-//	password string
-//}
-
+// NewTenantManager returns the manager whose SyncTenants makes sure each
+// tenant's schema exists. The secret must still be 32 bytes (the same error
+// as before), but it is no longer used: since v2.1.0 no per-tenant role is
+// created and no credentials are decrypted.
+//
+// Deprecated: use EnsureTenantSchema, or tenancy.Manager, which do the same
+// without a secret.
 func NewTenantManager(db *gorm.DB, secret string) (*TenantManager, error) {
 	return tenant.NewTenantManager(db, secret)
+}
+
+// EnsureTenantSchema creates the namespace's PostgreSQL schema when it does
+// not exist yet and does nothing when it does. The name must be a plain SQL
+// identifier (letters, digits, underscore). It needs no tenant credentials
+// and no CREATEROLE; creating a missing schema needs CREATE on the database.
+func EnsureTenantSchema(ctx context.Context, db *gorm.DB, namespace string) error {
+	return tenant.EnsureSchema(ctx, db, namespace)
 }
 
 // GenerateRandomString creates a random alphanumeric string of the given length.

@@ -1,7 +1,7 @@
 package servers
 
 import (
-	"log"
+	"log/slog"
 	"sync"
 )
 
@@ -30,7 +30,7 @@ func (sm *ServerManager) StartAll() {
 		go func(s Server) {
 			defer wg.Done()
 			if err := s.Start(); err != nil {
-				log.Printf("Error starting server: %v", err)
+				slog.Error("server stopped with an error", slog.Any("error", err))
 			}
 		}(server)
 	}
@@ -41,7 +41,7 @@ func (sm *ServerManager) StartAll() {
 func (sm *ServerManager) StopAll() {
 	for _, server := range sm.servers {
 		if err := server.Stop(); err != nil {
-			log.Printf("Error stopping server: %v", err)
+			slog.Error("server failed to stop", slog.Any("error", err))
 		}
 	}
 }
