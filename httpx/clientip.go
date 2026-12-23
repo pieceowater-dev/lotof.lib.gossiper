@@ -62,3 +62,32 @@ func ClientIPFromRequest(r *http.Request) string {
 	}
 	return host
 }
+
+// AddressKey is the key to count a client address under (rate limits,
+// failed sign-in counters): an IPv4 address as it is, an IPv6 address cut to
+// its /64 prefix ("2001:db8:1:2::/64"). One subscriber usually holds a whole
+// /64, so counting single IPv6 addresses gives every new address from it a
+// fresh budget. An IPv4-mapped IPv6 address counts as its IPv4 address;
+// anything that does not parse is returned unchanged.
+func AddressKey(ip string) string {
+	parsed := net.ParseIP(strings.TrimSpace(ip))
+	if parsed == nil {
+		return ip
+	}
+	if v4 := parsed.To4(); v4 != nil {
+		return v4.String()
+	}
+	mask := net.CIDRMask(64, 128)
+	return (&net.IPNet{IP: parsed.Mask(mask), Mask: mask}).String()
+}
+
+// ClientKey is AddressKey(ClientIP(c)): the key a per-client limiter should
+// count a request under.
+func ClientKey(c *fiber.Ctx) string {
+	return AddressKey(ClientIP(c))
+}
+
+// ClientKeyFromRequest is ClientKey for a net/http request.
+func ClientKeyFromRequest(r *http.Request) string {
+	return AddressKey(ClientIPFromRequest(r))
+}

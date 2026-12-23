@@ -21,6 +21,11 @@ const ReadinessService = "readiness"
 // result under ReadinessService: SERVING while check returns nil, NOT_SERVING
 // otherwise. It starts NOT_SERVING, runs the first check immediately, and
 // logs every transition. Run it in its own goroutine.
+//
+// check covers local dependencies only (PingDatabase for the service's own
+// database), never another service. With several checks, collect them in an
+// httpx.Readiness and pass its Check, so /health/ready and the gRPC
+// readiness service answer from the same set.
 func WatchReadiness(ctx context.Context, hs *health.Server, interval time.Duration, check func(context.Context) error) {
 	hs.SetServingStatus(ReadinessService, healthgrpc.HealthCheckResponse_NOT_SERVING)
 	ready := false

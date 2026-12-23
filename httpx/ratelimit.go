@@ -15,8 +15,11 @@ import (
 
 // RateLimitConfig tunes RateLimit. The zero value is usable: every field has a default.
 //
-// The bucket is always chosen by the client address (ClientIP), never by a client-supplied header, so changing a
-// header does not yield a fresh bucket. A request that carries credentials (an Authorization header or one of
+// The bucket is always chosen by the client address (ClientIP, an IPv6 address counted by its /64 prefix, see
+// AddressKey), never by a client-supplied header, so changing a header does not yield a fresh bucket.
+//
+// Buckets live in the memory of each pod: with N replicas behind the load balancer a client gets up to N times the
+// budget, and a restart refills every bucket. Set the budgets with the replica count in mind. A request that carries credentials (an Authorization header or one of
 // CredentialHeaders) only gets the larger CredentialedPerMinute budget: signed-in people share an office address and
 // poll more. The credential is NOT verified here, so a junk header buys at most that bounded multiple; the strict
 // limit that matters for abuse (anonymous GraphQL mutations) is the one a bot without any header runs into.
@@ -259,7 +262,7 @@ func RateLimit(cfg RateLimitConfig) fiber.Handler {
 				return c.Next()
 			}
 		}
-		ip := ClientIP(c)
+		ip := AddressKey(ClientIP(c))
 		creds := hasCredentials(c, cfg.CredentialHeaders)
 		// Separate buckets: a bot hammering anonymously must not use up the budget of the signed-in people behind the same address.
 		perMinute, key := cfg.AnonymousPerMinute, "anon:"+ip

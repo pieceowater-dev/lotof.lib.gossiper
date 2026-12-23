@@ -136,15 +136,23 @@ func HealthHandler(serviceName string) fiber.Handler {
 }
 
 // RegisterHealthRoutes wires GET /health, /health/live and /health/ready --
-// the endpoints the k8s probes and uptime checks use.
+// the endpoints the k8s probes and uptime checks use. All three always
+// answer 200; RegisterHealthRoutesReady makes /health/ready run checks.
 func RegisterHealthRoutes(app *fiber.App, serviceName string) {
+	RegisterHealthRoutesReady(app, serviceName, nil)
+}
+
+// RegisterHealthRoutesReady is RegisterHealthRoutes with /health/ready
+// answering from ready: 200 while every check passes, 503 when one fails,
+// with the check names and "ok"/"failed" in the body. A nil or empty ready
+// keeps the plain 200. /health and /health/live never run checks: a failing
+// database must take the pod out of rotation, not get it restarted.
+func RegisterHealthRoutesReady(app *fiber.App, serviceName string, ready *Readiness) {
 	app.Get("/health", HealthHandler(serviceName))
 	app.Get("/health/live", func(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusOK).JSON(fiber.Map{"status": "ok", "service": serviceName, "check": "liveness"})
 	})
-	app.Get("/health/ready", func(c *fiber.Ctx) error {
-		return c.Status(fiber.StatusOK).JSON(fiber.Map{"status": "ok", "service": serviceName, "check": "readiness"})
-	})
+	app.Get("/health/ready", readyHandler(serviceName, ready))
 }
 
 // MountHealth wires the health routes every gateway exposes: /health,
@@ -152,7 +160,13 @@ func RegisterHealthRoutes(app *fiber.App, serviceName string) {
 // default health-check path). Pass root=false when something else, such as
 // the GraphQL playground in development, is served on "/".
 func MountHealth(app *fiber.App, serviceName string, root bool) {
-	RegisterHealthRoutes(app, serviceName)
+	MountHealthReady(app, serviceName, root, nil)
+}
+
+// MountHealthReady is MountHealth with /health/ready answering from ready
+// (see RegisterHealthRoutesReady). "/" stays a static 200 like /health.
+func MountHealthReady(app *fiber.App, serviceName string, root bool, ready *Readiness) {
+	RegisterHealthRoutesReady(app, serviceName, ready)
 	if root {
 		app.Get("/", HealthHandler(serviceName))
 	}

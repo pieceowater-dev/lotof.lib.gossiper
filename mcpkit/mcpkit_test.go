@@ -285,3 +285,29 @@ func TestDescribeServerTellsWhatTheKeyMayDo(t *testing.T) {
 		t.Fatalf("describe_server must be callable with a read key, got %+v %v", res, err)
 	}
 }
+
+func TestHandlerGuardCountsIPv6ByPrefix(t *testing.T) {
+	c := testConfig(ResolverFunc(func(context.Context, string) (*Principal, error) { return nil, nil }))
+	c.Guard = NewGuard(3, time.Minute)
+	h := c.Handler()
+	do := func(remote string) int {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/mcp", strings.NewReader(`{}`))
+		req.RemoteAddr = remote
+		req.Header.Set("Authorization", "Bearer lpt_bad")
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	// Three failures from three addresses of one /64 block the whole prefix.
+	for i, addr := range []string{"[2001:db8:5:6::1]:1", "[2001:db8:5:6::2]:1", "[2001:db8:5:6::3]:1"} {
+		if code := do(addr); code != 401 {
+			t.Fatalf("failure %d: %d", i, code)
+		}
+	}
+	if code := do("[2001:db8:5:6::99]:1"); code != http.StatusTooManyRequests {
+		t.Fatalf("a fresh address from the same /64 must be blocked too, got %d", code)
+	}
+	if code := do("[2001:db8:5:7::1]:1"); code != 401 {
+		t.Fatalf("another /64 is not blocked, got %d", code)
+	}
+}

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/pieceowater-dev/lotof.lib.gossiper/v2/httpx"
 )
 
 // Resolver turns the secret of an access key into the principal it belongs to.
@@ -128,7 +130,9 @@ func (c *Config) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, c.MaxBody)
 		secret := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
-		addr := ClientAddr(r)
+		// Failures count per address, an IPv6 address by its /64 (a client
+		// holds the whole prefix), and per replica.
+		addr := httpx.AddressKey(ClientAddr(r))
 		now := time.Now()
 		if c.Guard.Blocked(addr, now) {
 			TooMany(w, c.Guard.Window())
