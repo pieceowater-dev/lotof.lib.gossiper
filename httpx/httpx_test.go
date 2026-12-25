@@ -68,6 +68,9 @@ func TestCORS_SameHostOrigin(t *testing.T) {
 	if !strings.Contains(h["Access-Control-Allow-Headers"].(string), "MenuAuthorization") {
 		t.Fatalf("the gateway's own auth header must be allowed, got %v", h)
 	}
+	if !strings.Contains(h["Access-Control-Allow-Headers"].(string), "X-Request-ID") {
+		t.Errorf("the web client's X-Request-ID must be an allowed header, got %q", h["Access-Control-Allow-Headers"])
+	}
 	if h["Access-Control-Allow-Credentials"] != "true" {
 		t.Fatalf("credentials must be allowed for same-host, got %v", h)
 	}

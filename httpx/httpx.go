@@ -13,7 +13,9 @@ import (
 
 // baseAllowHeaders are the request headers every gateway accepts from the
 // browser; CORS appends the gateway's own auth header (e.g. MenuAuthorization).
-var baseAllowHeaders = []string{"Content-Type", "Authorization", "Namespace", "DeviceId", "Fingerprint", "X-Requested-With"}
+// X-Request-ID is the web client's correlation ID of the request
+// (observability.FiberMiddleware keeps it when valid).
+var baseAllowHeaders = []string{"Content-Type", "Authorization", "Namespace", "DeviceId", "Fingerprint", "X-Requested-With", "X-Request-ID"}
 
 // NormalizeAPIPathPrefix strips a leading "/api-<service>" segment (e.g.
 // "/api-menu/query" -> "/query") so routes registered as plain "/query"

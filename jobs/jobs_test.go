@@ -12,9 +12,14 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
+
+	"github.com/pieceowater-dev/lotof.lib.gossiper/v2/observability"
 )
 
 type gormDB struct{ db *gorm.DB }
@@ -349,5 +354,41 @@ func TestStartRunsInTheBackgroundPG(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the job did not run")
+	}
+}
+
+// TestEveryRunIsItsOwnTracePG: the context a run gets carries a request ID
+// and a span of its own, so the run's log lines and gRPC calls can be found
+// together, and two runs never share them.
+func TestEveryRunIsItsOwnTracePG(t *testing.T) {
+	db := openTestDB(t)
+	name := jobName(t, db)
+	// Services install the SDK provider through observability.Init; without
+	// one the global provider is a no-op that assigns no trace IDs.
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider())
+	t.Cleanup(func() { otel.SetTracerProvider(prev) })
+
+	var ids, traces []string
+	fn := func(ctx context.Context) error {
+		ids = append(ids, observability.RequestID(ctx))
+		traces = append(traces, trace.SpanContextFromContext(ctx).TraceID().String())
+		return nil
+	}
+	for i := 0; i < 2; i++ {
+		if i > 0 {
+			makeDue(t, db, name)
+		}
+		if ran, err := RunOnce(context.Background(), db, name, time.Hour, fn); !ran || err != nil {
+			t.Fatalf("run %d: ran=%v err=%v", i, ran, err)
+		}
+	}
+	for i := range ids {
+		if observability.ValidRequestID(ids[i]) == "" || traces[i] == (trace.TraceID{}).String() {
+			t.Fatalf("run %d has no request ID or trace: id=%q trace=%q", i, ids[i], traces[i])
+		}
+	}
+	if ids[0] == ids[1] || traces[0] == traces[1] {
+		t.Errorf("two runs must not share a request ID or a trace: %v %v", ids, traces)
 	}
 }

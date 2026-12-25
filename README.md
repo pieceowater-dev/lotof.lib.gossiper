@@ -130,6 +130,26 @@ A missing key or a value of 0 or below is no cap ("limit 0 = unlimited"); rows a
 
 `InitObservability(ctx, cfg)` returns a `slog` logger, a tracer and a shutdown function. Logs are JSON in production and text in development (`ENVIRONMENT` = `development`, `dev`, `local`, `test`); `LOG_FORMAT=json|text` overrides. E-mail addresses and phone numbers are masked in messages, string attributes and error texts (`observability.MaskPII`, `NewMaskingHandler`); `appkit.Run` makes sure the default logger masks too, which covers the standard `log` package (`appkit.WithoutLogger()` opts out). Spans are exported over OTLP/HTTP only when `Config.OtlpEndpoint` is set; without it trace and span IDs are still assigned, so logs stay correlatable. Plug the Fiber middleware and the gRPC server/client interceptors in to get `request_id`, W3C trace context propagation across services, and `tenant`/`user` fields in log lines.
 
+How a request is followed:
+
+- **The ID itself.**
+  - The gateway takes the caller's `X-Request-ID` if it is a valid ID (`ValidRequestID`), otherwise it makes one.
+  - It returns the ID in the `X-Request-ID` response header.
+  - It passes the ID and the W3C `traceparent` to every gRPC call. A service down the line logs with the same `request_id` and `trace_id`.
+  - The ID is also the span attribute `request.id`, so an ID from a user's error message leads to the trace.
+- **Log lines carry it on their own when logged with the request's context:** `slog.InfoContext(ctx, ...)`, `logger.WarnContext(ctx, ...)` or `observability.LoggerFromContext(ctx, logger)`. A plain `slog.Info(...)` has no request to name.
+- **Background work gets an ID too.**
+  - `jobs` runs and tenant warmup passes get their own request ID and root span.
+  - Your own goroutines and consumers start one with `observability.StartBackground(ctx, "what it does")`. Call the returned function with the error when the work is done.
+- **Log levels follow the outcome.**
+  - A gRPC call that ends in a server fault (Internal, Unavailable, Unknown, DeadlineExceeded, Unimplemented, DataLoss) is ERROR.
+  - A refusal or a missing record is a normal outcome: INFO on the server, WARN on the client.
+  - `latency_ms` is in milliseconds. `remote_ip` is the visitor behind the load balancer (`httpx.ClientIP`).
+- **Where spans go.**
+  - `OTEL_EXPORTER_OTLP_ENDPOINT` set to `host:port` or `http://host:port` sends them to a collector in the cluster.
+  - Set to `https://host/base` it sends them to a hosted backend over TLS, at `/base/v1/traces`. Put its API key in `OTEL_EXPORTER_OTLP_HEADERS`, e.g. `authorization=Basic ...`.
+  - Sampling follows the caller; `TRACE_SAMPLE_RATIO` decides only for traces that start in the service.
+
 ## MCP for AI clients (`mcpkit`)
 
 `mcpkit` is the shared half of an MCP endpoint (Claude, ChatGPT and other clients) so a service writes only its own tools. It is built on the official `modelcontextprotocol/go-sdk` and is used by the gateways of Pages, Menu, Plans, Contacts, Goods, Issues and Atrace.

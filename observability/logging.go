@@ -33,7 +33,8 @@ type LogOptions struct {
 
 // NewLogHandler is the platform's log handler: JSON (or text) lines on w,
 // with e-mail addresses and phone numbers masked by MaskPII unless
-// opts.KeepPII is set.
+// opts.KeepPII is set. A record logged with a context gets that context's
+// request_id, trace_id, span_id, tenant and user (see NewContextHandler).
 func NewLogHandler(w io.Writer, opts LogOptions) slog.Handler {
 	ho := &slog.HandlerOptions{Level: opts.Level, AddSource: opts.AddSource}
 	var h slog.Handler
@@ -42,6 +43,7 @@ func NewLogHandler(w io.Writer, opts LogOptions) slog.Handler {
 	} else {
 		h = slog.NewJSONHandler(w, ho)
 	}
+	h = NewContextHandler(h)
 	if opts.KeepPII {
 		return h
 	}
@@ -89,8 +91,11 @@ func NewMaskingHandler(next slog.Handler) slog.Handler {
 }
 
 // IsMaskingHandler reports whether h is a handler made by NewMaskingHandler
-// (or NewLogHandler without KeepPII).
+// (or NewLogHandler without KeepPII), also under NewContextHandler.
 func IsMaskingHandler(h slog.Handler) bool {
+	if c, ok := h.(*contextHandler); ok {
+		h = c.next
+	}
 	_, ok := h.(*maskingHandler)
 	return ok
 }

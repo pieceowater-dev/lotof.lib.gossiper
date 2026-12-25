@@ -12,6 +12,7 @@ import (
 
 	pgdb "github.com/pieceowater-dev/lotof.lib.gossiper/v2/internal/db"
 	"github.com/pieceowater-dev/lotof.lib.gossiper/v2/internal/tenant"
+	"github.com/pieceowater-dev/lotof.lib.gossiper/v2/observability"
 )
 
 // Database is the Postgres handle a tenant-scoped service holds
@@ -353,12 +354,19 @@ func (m *Manager) openDB() (Database, error) {
 // provisions (creates schema + AutoMigrate) each one. A failure is logged,
 // not fatal: schemas are also created on demand through NewTenant.
 func (m *Manager) ConfigTenants() {
-	logger := m.logger("")
+	// A warmup pass is one trace with one request ID: its lines, the call to
+	// Hub and every tenant's migration can be found together.
+	ctx, end := observability.StartBackground(context.Background(), "tenant warmup")
+	var passErr error
+	defer func() { end(passErr) }()
+
+	logger := observability.LoggerFromContext(ctx, m.logger(""))
 	logger.Info("tenant warmup: discovering namespaces")
 
 	defer func() {
 		if r := recover(); r != nil {
 			logger.Error("tenant warmup: recovered from panic", slog.Any("panic", r))
+			passErr = fmt.Errorf("tenant warmup panicked: %v", r)
 		}
 	}()
 
@@ -366,11 +374,10 @@ func (m *Manager) ConfigTenants() {
 		return
 	}
 
-	ctx := context.Background()
-
 	tenants, err := m.cfg.Hub.Tenants(ctx)
 	if err != nil {
 		logger.Warn("tenant warmup: could not list namespaces; schemas are still created on demand through NewTenant", slog.Any("error", err))
+		passErr = err
 		return
 	}
 
@@ -383,13 +390,19 @@ func (m *Manager) ConfigTenants() {
 	database, err := m.openDB()
 	if err != nil {
 		logger.Error("tenant warmup: could not open the database", slog.Any("error", err))
+		passErr = err
 		return
 	}
 
 	migrated, current, failed := 0, 0, 0
+	defer func() {
+		if failed > 0 && passErr == nil {
+			passErr = fmt.Errorf("tenant warmup: %d of %d namespaces failed", failed, count)
+		}
+	}()
 	for i := range tenants {
 		t := tenants[i]
-		tl := m.logger(t.Namespace)
+		tl := observability.LoggerFromContext(ctx, m.logger(t.Namespace))
 
 		// A tenant that is already at the target version is only registered with this pod. Running
 		// AutoMigrate over it again flips its status to "running" for the whole migration, and the

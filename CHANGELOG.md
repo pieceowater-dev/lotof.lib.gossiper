@@ -7,6 +7,61 @@ service owner can tell from this file whether an update needs a look before it
 ships. Releases up to v2.0.114 were tagged on every push and have no entries
 here; read `git log` for them.
 
+## v2.2.0 (2026-12-25)
+
+Tracing and correlation IDs end to end. Nothing to change in a service: bump
+the version and the new log fields and spans appear.
+
+### Behaviour changed
+
+- **Log lines logged with a context carry the request's IDs.**
+  - Every platform logger adds them: `NewLogHandler`, which is used by `observability.Init`, `appkit` and `InitLogger`.
+  - The fields are `request_id`, `trace_id`, `span_id`, `tenant` and `user`, taken from the context of `slog.InfoContext(ctx, ...)`, `logger.ErrorContext(ctx, ...)` and the like.
+  - A field the line or the logger already has (`LoggerFromContext`, `Logger.With`) is not added twice.
+  - Lines logged without a context are unchanged.
+- **A caller's request ID must look like one.**
+  - `FiberMiddleware` and `GRPCServerInterceptor` keep an incoming `X-Request-ID` (or `X-Correlation-ID`) only if it is 8–128 characters of letters, digits, `-`, `_`, `.` and `:` (`ValidRequestID`).
+  - Any other value gets a fresh ID. A browser could otherwise write anything into every log line of its request.
+- **A refused gRPC call is not an error.**
+  - Server side (`GRPCServerInterceptor`):
+    - only server faults are logged at ERROR as "grpc request failed" and mark the span failed: Internal, Unavailable, Unknown, DeadlineExceeded, Unimplemented and DataLoss;
+    - NotFound, PermissionDenied, InvalidArgument and the other codes are logged at INFO as "grpc request completed", with `grpc_code` and `error`.
+  - Client side (`GRPCClientInterceptor`):
+    - a successful call is logged at DEBUG, it was INFO. The called service logs it with the same IDs;
+    - a refused call is logged at WARN;
+    - a server fault is logged at ERROR.
+- **`latency_ms` is in milliseconds now.**
+  - It used to be nanoseconds under a milliseconds name, because `slog.Duration` writes nanoseconds: 8942373 meant 8.9 ms.
+  - It is now a float with microsecond precision.
+  - gRPC lines, server and client, carry it as well.
+- **`remote_ip` is the visitor now.** It used to be the load balancer's address. It is now `httpx.ClientIP`, the same address the rate limits count.
+- **gRPC lines carry `tenant`,** taken from the caller's `namespace` metadata.
+- **Sampling follows the caller.**
+  - The sampler is `ParentBased(TraceIDRatioBased(SampleRatio))`.
+  - A call the caller sampled is sampled here too, so a trace is either complete or absent.
+  - `SampleRatio` decides only for traces that start in this service.
+- **OTLP can go to a hosted backend.**
+  - An `https://host[/base]` endpoint is exported over TLS to `/base/v1/traces`.
+  - `OTEL_EXPORTER_OTLP_HEADERS` (an API key) is honoured.
+  - Before, every endpoint was plain HTTP and its path was dropped.
+  - `host:port` and `http://...` work as before, for a collector in the cluster.
+- **Background work is traced.** Each run of a `jobs` job and each tenant warmup pass gets its own request ID and root span. Their log lines carry them, and so do the gRPC calls they make.
+- **HTTP spans are named after the matched route.**
+  - The name is like "POST /query"; it used to be the middleware's own route.
+  - Spans carry `request.id` and the status code.
+  - A 5xx response marks the span failed.
+- **Span error texts are masked** with `MaskPII`, like the logs.
+
+### Added
+
+- `observability.StartBackground(ctx, name, attrs...)`: a root span and a request ID for work no request started, such as a goroutine that outlives its request or a queue consumer.
+- `observability.NewContextHandler`, `observability.ValidRequestID`, `observability.SpanAttrRequestID` and the `LogKey*` constants.
+- `httpx.CORS` allows the `X-Request-ID` request header. The web client sends one with every API call, and shows its first eight characters as the error code of a technical failure.
+
+### Fixed
+
+- `FiberMiddleware` copies header values before they can outlive the request: fasthttp reuses its buffer for the next request on the connection. Gateways built with `httpx.FiberConfig()` were not affected, because it sets `Immutable`.
+
 ## v2.1.0 (2026-12-23)
 
 ### Behaviour changed

@@ -42,6 +42,7 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"gorm.io/gorm"
 
 	"github.com/pieceowater-dev/lotof.lib.gossiper/v2/observability"
@@ -256,14 +257,19 @@ func (j *job) attempt(ctx context.Context) (ran bool, wait time.Duration, err er
 		return false, time.Second, nil
 	}
 
+	// Every run is its own trace with its own request ID: the lines the job
+	// logs with its context and the gRPC calls it makes can be found together.
+	runCtx, end := observability.StartBackground(ctx, "job "+j.name, attribute.String("job.name", j.name))
+	log := observability.LoggerFromContext(runCtx, j.cfg.logger)
 	started := time.Now()
-	j.cfg.logger.Debug("job started", slog.String("job", j.name))
-	runErr := j.run(ctx, conn)
+	log.Debug("job started", slog.String("job", j.name))
+	runErr := j.run(runCtx, conn)
+	end(runErr)
 	if runErr != nil {
-		j.cfg.logger.Warn("job failed", slog.String("job", j.name),
+		log.Warn("job failed", slog.String("job", j.name),
 			slog.Duration("took", time.Since(started)), slog.Any("error", runErr))
 	} else {
-		j.cfg.logger.Debug("job finished", slog.String("job", j.name), slog.Duration("took", time.Since(started)))
+		log.Debug("job finished", slog.String("job", j.name), slog.Duration("took", time.Since(started)))
 	}
 	return true, j.finish(ctx, conn, pool, runErr), runErr
 }
@@ -370,7 +376,7 @@ func (j *job) run(ctx context.Context, conn *sql.Conn) (err error) {
 
 	defer func() {
 		if r := recover(); r != nil {
-			j.cfg.logger.Error("job panicked", slog.String("job", j.name),
+			observability.LoggerFromContext(ctx, j.cfg.logger).Error("job panicked", slog.String("job", j.name),
 				slog.String("panic", fmt.Sprint(r)), slog.String("stack", string(debug.Stack())))
 			err = fmt.Errorf("jobs: %s panicked: %v", j.name, r)
 		}
@@ -397,7 +403,7 @@ func (j *job) keep(ctx context.Context, conn *sql.Conn, cancel context.CancelCau
 			err := conn.PingContext(pctx)
 			pcancel()
 			if err != nil {
-				j.cfg.logger.Error("job: the lock connection broke, cancelling the run",
+				observability.LoggerFromContext(ctx, j.cfg.logger).Error("job: the lock connection broke, cancelling the run",
 					slog.String("job", j.name), slog.Any("error", err))
 				cancel(ErrLockLost)
 				return
